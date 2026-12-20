@@ -1,14 +1,14 @@
 //! PKCS#1 v1.5 RSA-SHA256 detached-signature verification for signed CT log
 //! catalogs.
 //!
-//! Uses the `rsa` crate's own re-exported `sha2` (0.10) so the `Pkcs1v15Sign`
-//! generic and the digest stay on the same `digest` major — the crate's own
-//! `sha2` 0.11 (used elsewhere for cert fingerprints) is a different `digest`
-//! line and is deliberately NOT used here.
+//! `rsa` 0.10 and this crate's `sha2` 0.11 share the `digest` 0.11 line, so
+//! the `Pkcs1v15Sign` generic takes the crate's own `Sha256` directly. (Under
+//! `rsa` 0.9 they did not, and this module used `rsa`'s re-exported `sha2`
+//! 0.10 instead.)
 
 use rsa::pkcs8::DecodePublicKey;
-use rsa::sha2::{Digest, Sha256};
-use rsa::{Pkcs1v15Sign, RsaPublicKey};
+use sha2::{Digest, Sha256};
+use rsa::{Pkcs1v15Sign, PublicKey};
 use thiserror::Error;
 
 #[derive(Error, Debug)]
@@ -26,7 +26,7 @@ pub fn verify_rsa_sha256_pem(
     message: &[u8],
     signature: &[u8],
 ) -> Result<(), VerifyError> {
-    let key = RsaPublicKey::from_public_key_pem(pubkey_pem).map_err(|_| VerifyError::BadKey)?;
+    let key = PublicKey::from_public_key_pem(pubkey_pem).map_err(|_| VerifyError::BadKey)?;
     let digest = Sha256::digest(message);
     key.verify(Pkcs1v15Sign::new::<Sha256>(), &digest, signature)
         .map_err(|_| VerifyError::BadSignature)
@@ -38,7 +38,7 @@ pub fn verify_rsa_sha256_pem(
 /// `google.rs` (which this test pins to the embedded key).
 #[cfg(test)]
 pub fn spki_sha256_fingerprint16(pubkey_pem: &str) -> String {
-    let key = RsaPublicKey::from_public_key_pem(pubkey_pem)
+    let key = PublicKey::from_public_key_pem(pubkey_pem)
         .expect("embedded trust anchor PEM must parse");
     let der = rsa::pkcs8::EncodePublicKey::to_public_key_der(&key)
         .expect("embedded trust anchor must re-encode to SPKI DER");

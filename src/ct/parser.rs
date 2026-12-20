@@ -707,7 +707,7 @@ mod tests {
             .push(rcgen::DnType::StateOrProvinceName, "California");
         params.is_ca = rcgen::IsCa::NoCa;
         let cert = params
-            .self_signed(&rcgen::KeyPair::generate().unwrap())
+            .self_signed(&rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap())
             .unwrap();
         cert.der().to_vec()
     }
@@ -914,7 +914,8 @@ mod tests {
             leaf.serial_number
         );
 
-        // Signature algorithm: rcgen uses ECDSA P-256 by default
+        // Signature algorithm: the helper asks rcgen for ECDSA P-256 explicitly
+        // (rcgen 0.14.12 changed what KeyPair::generate() defaults to).
         assert_eq!(leaf.signature_algorithm.as_ref(), "ecdsa, sha256");
 
         // is_ca should be false (we set IsCa::NoCa)

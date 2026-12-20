@@ -45,33 +45,33 @@ sonic = ["dep:sonic-rs"]
 [dependencies]
 tokio = { version = "1.52", features = ["rt-multi-thread", "net", "sync", "time", "io-util", "io-std", "macros", "fs", "signal"] }
 axum = "0.8"
-axum-server = { version = "0.8", features = ["tls-rustls"] }
+axum-server = { version = "0.9", features = ["tls-rustls"] }
 tower = { version = "0.5", features = ["util"] }
-tower-http = { version = "0.6", features = ["cors"] }
+tower-http = { version = "0.7", features = ["cors"] }
 reqwest = { version = "0.13", features = ["json", "gzip", "brotli", "deflate", "rustls"] }
 serde = { version = "1.0", features = ["derive", "rc"] }
 serde_json = "1.0"
-simd-json = { version = "0.17", optional = true }
+simd-json = { version = "0.19", optional = true }
 sonic-rs = { version = "0.5", optional = true }
 serde_yaml = "0.9"
 x509-parser = "0.18"
-base64 = "0.22"
+base64 = "0.23"
 chrono = { version = "0.4", features = ["serde"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 futures-util = "0.3"
 # WebSocket upgrades are done by hand rather than through axum::extract::ws,
 # which cannot send the RSV1-flagged frames permessage-deflate needs.
-tokio-tungstenite = { version = "0.28", default-features = false, features = ["handshake"] }
+tokio-tungstenite = { version = "0.30", default-features = false, features = ["handshake"] }
 hyper = "1"
 hyper-util = { version = "0.1", features = ["tokio"] }
-metrics = "0.24"
-metrics-exporter-prometheus = "0.18"
+metrics = "0.25"
+metrics-exporter-prometheus = "0.19"
 thiserror = "2"
 sha1 = "0.11"
 sha2 = "0.11"
 bytes = "1.11"
-parking_lot = "0.12"
+parking_lot = "0.13"
 smallvec = { version = "1.15", features = ["serde"] }
 regex = "1.12"
 memchr = "2.8"
@@ -79,14 +79,14 @@ tokio-stream = { version = "0.1", features = ["sync"] }
 backon = "1"
 dashmap = "6"
 ahash = "0.8"
-notify = { version = "8", features = ["macos_kqueue"] }
+notify = { version = "9", features = ["macos_kqueue"] }
 subtle = "2.6"
 arc-swap = "1.9"
 tokio-util = { version = "0.7.18", features = ["full"] }
 futures = "0.3.32"
 flate2 = "1.1"
-quick_cache = "0.6"
-rsa = { version = "0.9.10", features = ["sha2", "pem"] }
+quick_cache = "0.8"
+rsa = { version = "0.10", features = ["encoding", "pkcs1v15"] }
 rustls = "0.23"
 rustls-native-certs = "0.8"
 static_ct_api = "0.2"
@@ -95,16 +95,16 @@ static_ct_api = "0.2"
 tlog_tiles = "0.2"
 signed_note = "0.2"
 p256 = { version = "0.13", features = ["pkcs8", "ecdsa"] }
-async-nats = "0.50"
+async-nats = "0.53"
 
 # jemalloc as global allocator: the ingest workload churns multi-MB transient
 # buffers across ~100 tasks; system allocators retain the freed pages in
 # arenas and RSS parks at the high-water mark. Not available on MSVC.
 [target.'cfg(not(target_env = "msvc"))'.dependencies]
-tikv-jemallocator = "0.6"
+tikv-jemallocator = "0.8"
 # Reads the allocator's own counters (allocated / resident / retained) so
 # /metrics can separate live heap from pages jemalloc has yet to return.
-tikv-jemalloc-ctl = { version = "0.6", features = ["use_std", "stats"] }
+tikv-jemalloc-ctl = { version = "0.8", features = ["use_std", "stats"] }
 
 [dev-dependencies]
 rcgen = "0.14"
@@ -113,7 +113,7 @@ smallvec = "1.15"
 # WebSocket client for the in-process handle_socket/handle_*_stream tests: a
 # real client drives the actual HTTP upgrade. Same version as the server-side
 # dependency above, with the client half (default features) turned on.
-tokio-tungstenite = "0.28"
+tokio-tungstenite = "0.30"
 
 # cargo-deb: `cargo deb` produces a package that installs the binary, the
 # systemd unit and the example config. The unit uses DynamicUser, so there is
