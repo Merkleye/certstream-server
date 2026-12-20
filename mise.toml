@@ -1,5 +1,5 @@
 [tools]
-node = "22" # .github/workflows/release.yml
+node = "26" # .github/workflows/release.yml (semantic-release 26 needs >=26.13)
 
 [tasks.test]
 description = "Run the cargo test suite with a statement-coverage floor"

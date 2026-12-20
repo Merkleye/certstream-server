@@ -8,9 +8,11 @@ use reqwest::Client;
 use signed_note::{Note, Verifier as NoteVerifier, VerifierList};
 use static_ct_api::RFC6962Verifier;
 use std::borrow::Cow;
+use std::collections::VecDeque;
 use std::fmt::Write;
 use std::sync::Arc;
 use std::time::Duration;
+use tokio_util::task::AbortOnDropHandle;
 use tracing::{debug, error, info, warn};
 
 use super::watcher::LogHealth;
@@ -19,6 +21,7 @@ use super::{
     parse_certificate_with_options,
 };
 use crate::config::{CheckpointSignatureMode, TreeSizeSource};
+use crate::models::VerificationState;
 use crate::models::{CertificateData, CertificateMessage, ChainCert, Source};
 
 /// A parsed static CT checkpoint.
@@ -47,8 +50,8 @@ pub struct Checkpoint {
 pub struct TileLeaf {
     pub submission_timestamp: u64,
     pub entry_type: u16,
-    /// Zero-copy slice of the shared decompressed tile buffer. Pre-1.5.3 this
-    /// was a per-leaf `Vec<u8>` copy — 256 allocations + ~2-3 MiB of memcpy
+    /// A refcounted slice of the shared decompressed tile buffer rather than a
+    /// per-leaf copy, which would be 256 allocations and a few MiB of memcpy
     /// per tile.
     pub cert_der: Bytes,
     pub is_precert: bool,
@@ -59,6 +62,13 @@ pub struct TileLeaf {
     /// match `tile_start_index + offset_in_tile`; a mismatch is logged as an
     /// integrity warning.
     pub leaf_index: Option<u64>,
+    /// The entry's RFC 6962 `TimestampedEntry`, exactly as it appeared in the
+    /// tile. Merkle verification hashes `[0x00, 0x00] || TimestampedEntry`,
+    /// and re-marshaling those bytes from the parsed fields would risk
+    /// producing a different encoding than the log signed — so the range is
+    /// sliced out of the shared tile buffer instead. A refcount bump, not a
+    /// copy.
+    pub timestamped_entry: Bytes,
 }
 
 /// Parse a `CtExtensions` blob and return the `leaf_index` value (extension
@@ -252,6 +262,125 @@ pub fn verify_checkpoint_signature(
 /// Returns `true` if the checkpoint should be accepted; only `enforce` mode on
 /// a `Failed` outcome returns `false`.
 #[allow(clippy::too_many_arguments)]
+/// NATS subjects are dot-delimited tokens; a log description contains spaces,
+/// quotes and dots of its own, any of which would silently reshape the
+/// subject hierarchy.
+pub fn subject_token(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let mut pending_sep = false;
+    for c in raw.chars() {
+        if c.is_ascii_alphanumeric() {
+            if pending_sep && !out.is_empty() {
+                out.push('-');
+            }
+            pending_sep = false;
+            out.extend(c.to_lowercase());
+        } else {
+            pending_sep = true;
+        }
+    }
+    if out.is_empty() { "unknown".to_string() } else { out }
+}
+
+/// Prove the new checkpoint's tree extends the last one this watcher verified.
+///
+/// Runs on a blocking thread: the tlog verifier is synchronous and fetches
+/// hash tiles as it goes, so it cannot run on a runtime worker.
+async fn check_tree_consistency(
+    reader: &Arc<crate::ct::merkle::HttpTileReader>,
+    last: &mut Option<(u64, tlog_tiles::Hash)>,
+    cp: &Checkpoint,
+    log_name: &str,
+    source_id: &str,
+) -> Result<(), String> {
+    let new_root = crate::ct::merkle::parse_root_hash(&cp.root_hash)?;
+    let new_size = cp.tree_size;
+
+    let Some((old_size, old_root)) = *last else {
+        // First checkpoint of this process: nothing to extend yet. It becomes
+        // the anchor every later checkpoint is proven against.
+        *last = Some((new_size, new_root));
+        return Ok(());
+    };
+    if new_size == old_size {
+        // Same size, so there is nothing to fetch — but the roots still have
+        // to agree, or the log replaced an entry in place.
+        return if old_root == new_root {
+            Ok(())
+        } else {
+            metrics::counter!(
+                "certstream_static_ct_consistency_failed",
+                "log" => log_name.to_string(),
+                "source_id" => source_id.to_string()
+            )
+            .increment(1);
+            Err(format!(
+                "tree size {new_size} is unchanged but its root is not; the log rewrote history"
+            ))
+        };
+    }
+
+    let reader = Arc::clone(reader);
+    let verdict = tokio::task::spawn_blocking(move || {
+        crate::ct::merkle::verify_consistency(&reader, old_size, old_root, new_size, new_root)
+    })
+    .await
+    .map_err(|e| format!("consistency check task failed: {e}"))?;
+
+    match verdict {
+        crate::ct::merkle::Verdict::Verified => {
+            metrics::counter!(
+                "certstream_static_ct_consistency_verified",
+                "log" => log_name.to_string(),
+                "source_id" => source_id.to_string()
+            )
+            .increment(1);
+            *last = Some((new_size, new_root));
+            Ok(())
+        }
+        // Could not read enough of the tree to decide. Near the head that is
+        // routinely the log having moved past the partial-tile widths this
+        // checkpoint implies.
+        //
+        // The anchor deliberately stays where it is. Moving it to an unproven
+        // tree would skip that transition permanently: the next check would
+        // prove B→C and nothing would ever prove A→B. Holding the anchor means
+        // the next attempt proves A→C instead, which covers the gap.
+        crate::ct::merkle::Verdict::Unavailable(reason) => {
+            metrics::counter!(
+                "certstream_static_ct_consistency_unavailable",
+                "log" => log_name.to_string(),
+                "source_id" => source_id.to_string()
+            )
+            .increment(1);
+            debug!(
+                log = %log_name,
+                reason = %reason,
+                anchor_size = old_size,
+                "consistency proof unavailable; keeping the last verified tree as the anchor"
+            );
+            Ok(())
+        }
+        crate::ct::merkle::Verdict::Mismatch(reason) => {
+            metrics::counter!(
+                "certstream_static_ct_consistency_failed",
+                "log" => log_name.to_string(),
+                "source_id" => source_id.to_string()
+            )
+            .increment(1);
+            Err(reason)
+        }
+    }
+}
+
+/// Whether to ingest under this checkpoint, and what its signature check
+/// found. The two differ: `warn` mode ingests a checkpoint whose signature
+/// failed, and a consumer is entitled to know that.
+struct CheckpointSignature {
+    accepted: bool,
+    state: VerificationState,
+}
+
 fn accept_checkpoint_signature(
     checkpoint_text: &str,
     expected_origin: &str,
@@ -260,7 +389,7 @@ fn accept_checkpoint_signature(
     log_desc: &str,
     log_name: &str,
     source_id: &str,
-) -> bool {
+) -> CheckpointSignature {
     match verify_checkpoint_signature(checkpoint_text, expected_origin, key_b64) {
         SigCheck::Verified => {
             metrics::counter!(
@@ -269,7 +398,10 @@ fn accept_checkpoint_signature(
                 "source_id" => source_id.to_string()
             )
             .increment(1);
-            true
+            CheckpointSignature {
+                accepted: true,
+                state: VerificationState::Verified,
+            }
         }
         SigCheck::Unverifiable(reason) => {
             metrics::counter!(
@@ -279,7 +411,10 @@ fn accept_checkpoint_signature(
             )
             .increment(1);
             debug!(log = %log_desc, reason, "checkpoint signature not verifiable; accepting");
-            true
+            CheckpointSignature {
+                accepted: true,
+                state: VerificationState::Unverified,
+            }
         }
         SigCheck::Failed(reason) => {
             metrics::counter!(
@@ -291,11 +426,17 @@ fn accept_checkpoint_signature(
             match mode {
                 CheckpointSignatureMode::Enforce => {
                     warn!(log = %log_desc, reason, "checkpoint signature verification failed; rejecting (enforce mode)");
-                    false
+                    CheckpointSignature {
+                        accepted: false,
+                        state: VerificationState::Failed,
+                    }
                 }
                 CheckpointSignatureMode::Warn => {
                     warn!(log = %log_desc, reason, "checkpoint signature verification failed; accepting (warn mode)");
-                    true
+                    CheckpointSignature {
+                        accepted: true,
+                        state: VerificationState::Failed,
+                    }
                 }
             }
         }
@@ -376,6 +517,9 @@ fn parse_one_leaf(data: &Bytes, offset: &mut usize) -> Option<TileLeaf> {
     if *offset + 10 > data.len() {
         return None;
     }
+    // The TimestampedEntry runs from here to the end of the extensions field,
+    // in both entry shapes.
+    let entry_start = *offset;
 
     let submission_timestamp = u64::from_be_bytes(data[*offset..*offset + 8].try_into().ok()?);
     *offset += 8;
@@ -427,6 +571,7 @@ fn parse_one_leaf(data: &Bytes, offset: &mut usize) -> Option<TileLeaf> {
         }
         let leaf_index = parse_leaf_index_ext(&data[*offset..*offset + ext_len]);
         *offset += ext_len;
+        let timestamped_entry = data.slice(entry_start..*offset);
 
         if *offset + 3 > data.len() {
             return None;
@@ -449,6 +594,7 @@ fn parse_one_leaf(data: &Bytes, offset: &mut usize) -> Option<TileLeaf> {
             is_precert,
             chain_fingerprints,
             leaf_index,
+            timestamped_entry,
         });
     } else {
         return None;
@@ -464,6 +610,7 @@ fn parse_one_leaf(data: &Bytes, offset: &mut usize) -> Option<TileLeaf> {
     }
     let leaf_index = parse_leaf_index_ext(&data[*offset..*offset + ext_len]);
     *offset += ext_len;
+    let timestamped_entry = data.slice(entry_start..*offset);
 
     let chain_fingerprints = read_chain_fingerprints(data, offset)?;
 
@@ -474,6 +621,7 @@ fn parse_one_leaf(data: &Bytes, offset: &mut usize) -> Option<TileLeaf> {
         is_precert,
         chain_fingerprints,
         leaf_index,
+        timestamped_entry,
     })
 }
 
@@ -593,7 +741,33 @@ fn full_tile_floor(tree_size: u64) -> u64 {
     (tree_size / 256) * 256
 }
 
-/// Issue #10: `fingerprint` is used directly as the cache key — no hex String on cache hit.
+/// How far to read under a head of `tree_size`: the last full tile, and the
+/// newest partial one only after it has stayed partial for `wait`. Reading a
+/// partial tile starts a new wait, so a slow log is not refetched every poll.
+fn partial_tile_read_to(
+    tree_size: u64,
+    wait: Duration,
+    since: &mut Option<(u64, std::time::Instant)>,
+    now: std::time::Instant,
+) -> u64 {
+    if wait.is_zero() || tree_size.is_multiple_of(256) {
+        return tree_size;
+    }
+    let tile = tree_size / 256;
+    let started = match *since {
+        Some((t, at)) if t == tile => at,
+        _ => now,
+    };
+    if now.duration_since(started) >= wait {
+        *since = Some((tile, now));
+        tree_size
+    } else {
+        *since = Some((tile, started));
+        full_tile_floor(tree_size)
+    }
+}
+
+/// Keyed on the raw fingerprint bytes, so a cache hit renders no hex string.
 /// Only on a cache miss do we compute the hex string for the HTTP URL.
 ///
 /// The fetched DER is parsed once here and cached as `Arc<ChainCert>`;
@@ -667,7 +841,7 @@ const MAX_DECOMPRESSED_TILE_BYTES: u64 = 16 * 1024 * 1024;
 /// decompressed stream would exceed the cap (caller must check the slice's
 /// length against the original `data.len()` if it wants to discriminate).
 ///
-/// Pre-1.5.0 used `read_to_end` with no cap — a hostile or buggy CDN could
+/// An uncapped `read_to_end` here would let a hostile or buggy CDN
 /// serve a small gzip stream that expanded to gigabytes and OOM'd the
 /// process.
 pub fn decompress_tile(data: &[u8]) -> Cow<'_, [u8]> {
@@ -703,6 +877,76 @@ fn tail_start(tree_size: u64, overlap: u64) -> u64 {
     tree_size.saturating_sub(overlap)
 }
 
+struct QueuedTile {
+    tile_index: u64,
+    entries_in_tile: u64,
+    url: String,
+    requested_at: std::time::Instant,
+    fetch: AbortOnDropHandle<super::FetchOutcome>,
+}
+
+fn spawn_tile_fetch(
+    client: &Client,
+    limiter: &Option<super::OperatorRateLimiter>,
+    url: &str,
+    timeout: Duration,
+    log_desc: &str,
+) -> AbortOnDropHandle<super::FetchOutcome> {
+    let client = client.clone();
+    let limiter = limiter.clone();
+    let url = url.to_string();
+    let desc = log_desc.to_string();
+    AbortOnDropHandle::new(tokio::spawn(async move {
+        // Respect per-operator rate limit before making request
+        if let Some(ref l) = limiter {
+            l.tick().await;
+        }
+        match client.get(&url).timeout(timeout).send().await {
+            Ok(resp) => {
+                let status = resp.status();
+                if status.is_success() {
+                    match resp.bytes().await {
+                        Ok(b) => super::FetchOutcome::Body(b),
+                        Err(e) => super::FetchOutcome::Net(e.to_string()),
+                    }
+                } else {
+                    let retry_after_ms = (status.as_u16() == 429)
+                        .then(|| super::normalize::parse_retry_after(resp.headers(), &desc));
+                    super::FetchOutcome::Http(status, retry_after_ms)
+                }
+            }
+            Err(e) => super::FetchOutcome::Net(e.to_string()),
+        }
+    }))
+}
+
+/// A checkpoint response read to the end. The body is read where the request
+/// is sent: reqwest's total timeout also covers reading it, and a prefetched
+/// response can wait well past that before the poll gets to it.
+struct CheckpointReply {
+    status: reqwest::StatusCode,
+    /// Set for a 429 only.
+    retry_after_ms: Option<u64>,
+    body: reqwest::Result<String>,
+}
+
+async fn fetch_checkpoint(
+    client: &Client,
+    url: &str,
+    timeout: Duration,
+    log_desc: &str,
+) -> reqwest::Result<CheckpointReply> {
+    let resp = client.get(url).timeout(timeout).send().await?;
+    let status = resp.status();
+    let retry_after_ms = (status.as_u16() == 429)
+        .then(|| super::normalize::parse_retry_after(resp.headers(), log_desc));
+    Ok(CheckpointReply {
+        status,
+        retry_after_ms,
+        body: resp.text().await,
+    })
+}
+
 /// Static CT (checkpoint + tile protocol) watcher loop.
 #[allow(clippy::too_many_arguments)]
 pub async fn run_static_ct_watcher(log: CtLog, ctx: WatcherContext) {
@@ -716,6 +960,8 @@ pub async fn run_static_ct_watcher(log: CtLog, ctx: WatcherContext) {
         tracker,
         shutdown,
         dedup,
+        filters,
+        nats,
         rate_limiter,
         streams,
         issuer_cache: shared_issuer_cache,
@@ -738,7 +984,56 @@ pub async fn run_static_ct_watcher(log: CtLog, ctx: WatcherContext) {
     let source = Arc::new(Source {
         name: Arc::from(log.description.as_str()),
         url: Arc::from(base_url.as_str()),
+        log_id: log.log_id.as_deref().map(Arc::from),
+        operator: Arc::from(log.operator_name()),
+        log_type: "static_ct",
     });
+    // Updated from the checkpoint this watcher is currently reading under.
+    let mut verification = crate::models::Verification::default();
+
+    // Durable output. The subject carries operator and log so a consumer can
+    // subscribe to one of either instead of the whole feed; the message id
+    // prefix is the log's identity, so a re-read after a restart republishes
+    // under the same id and is deduplicated by the server.
+    let nats_subject = nats.as_ref().map(|_| {
+        format!(
+            "certstream.{}.{}",
+            subject_token(&log.operator),
+            subject_token(&log.description)
+        )
+    });
+    let log_id_for_msgs: Arc<str> = Arc::from(
+        log.log_id
+            .as_deref()
+            .filter(|id| !id.is_empty())
+            .unwrap_or(base_url.as_str()),
+    );
+
+    // Merkle verification state. `tile_reader` is built once per watcher so
+    // its verified-tile cache survives across checkpoints; the previous
+    // checkpoint is held in memory only, so consistency checking starts from
+    // the first checkpoint of this process rather than from a stored root.
+    let merkle_mode = config.merkle_verification;
+    let tile_reader = merkle_mode.checks_consistency().then(|| {
+        Arc::new(crate::ct::merkle::HttpTileReader::new(
+            &base_url,
+            client.clone(),
+            Duration::from_secs(config.request_timeout_secs),
+            tokio::runtime::Handle::current(),
+            rate_limiter.clone(),
+        ))
+    });
+    let mut last_verified_tree: Option<(u64, tlog_tiles::Hash)> = None;
+
+    // Names-tiles mode. `None` until the first tile fetch settles it: a log
+    // that serves the extension is read that way from then on, one that 404s
+    // falls back to data tiles permanently rather than probing every poll.
+    let names_mode = config.names_tiles == crate::config::NamesTiles::Prefer;
+    let mut serves_names_tiles: Option<bool> = if names_mode { None } else { Some(false) };
+    // Root of the checkpoint the current drain is reading under. Inclusion is
+    // proven against this exact tree, not against whatever the head is by the
+    // time the tile lands.
+    let mut last_checkpoint_root = String::new();
 
     metrics::gauge!(
         "certstream_ct_runtime_log_info",
@@ -751,17 +1046,23 @@ pub async fn run_static_ct_watcher(log: CtLog, ctx: WatcherContext) {
     .set(1.0);
 
     let health = Arc::new(LogHealth::new());
-    // P1 fix: use the SHARED issuer cache from WatcherContext instead of
-    // allocating a fresh per-watcher cache. With 55 static-CT logs this
-    // was up to 55 × 10K entries (~500 MiB worst case); now a single
-    // 10K-entry cache amortises issuer DERs across all logs of the same
-    // operator (and across different operators sharing a root).
+    // The shared cache from WatcherContext, not a per-watcher one: a
+    // 10K-entry cache per log across ~55 static-CT logs would hold the same
+    // issuer DERs many times over.
     let issuer_cache: Arc<IssuerCache> = shared_issuer_cache;
     let poll_interval = Duration::from_millis(config.poll_interval_ms);
+    let mut unchanged_polls: u32 = 0;
+    let partial_tile_wait = Duration::from_secs(config.partial_tile_wait_secs);
+    // Tile index and the moment this watcher started waiting for it to fill.
+    let mut partial_tile_since: Option<(u64, std::time::Instant)> = None;
+    // Submission time of the newest entry read, for `max_catchup_lag_secs`.
+    let mut newest_read: Option<f64> = None;
+    // When the watcher last fell behind its log's head; None while caught up.
+    let mut behind_since: Option<f64> = None;
     let timeout = Duration::from_secs(config.request_timeout_secs);
     let fetch_concurrency = config.fetch_concurrency.max(1) as usize;
 
-    // Issue #3: Pre-register metric handles — no String allocation per certificate.
+    // Registered once, with their labels, so the hot loop allocates none.
     let counter_tiles = metrics::counter!(
         "certstream_static_ct_tiles_fetched",
         "log" => log_name.clone(),
@@ -852,10 +1153,11 @@ pub async fn run_static_ct_watcher(log: CtLog, ctx: WatcherContext) {
                     .map_err(|e| e.to_string())
             } else {
                 match client.get(&checkpoint_url).timeout(timeout).send().await {
+                    Ok(resp) if !resp.status().is_success() => Err(format!("HTTP {}", resp.status())),
                     Ok(resp) => match resp.text().await {
                         Ok(text) => match parse_checkpoint(&text, &expected_origin) {
                             Some(cp) => {
-                                if accept_checkpoint_signature(
+                                let sig = accept_checkpoint_signature(
                                     &text,
                                     &expected_origin,
                                     log.key.as_deref(),
@@ -863,7 +1165,9 @@ pub async fn run_static_ct_watcher(log: CtLog, ctx: WatcherContext) {
                                     &log.description,
                                     &log_name,
                                     &source_id,
-                                ) {
+                                );
+                                verification.checkpoint_signature = sig.state;
+                                if sig.accepted {
                                     Ok(cp.tree_size)
                                 } else {
                                     Err("checkpoint signature rejected".to_string())
@@ -884,7 +1188,7 @@ pub async fn run_static_ct_watcher(log: CtLog, ctx: WatcherContext) {
                             log = %log.description,
                             attempts = attempt,
                             error = %reason,
-                            "initial checkpoint fetch failed after retries, exiting watcher"
+                            "initial checkpoint fetch failed after retries; the supervisor will start the watcher again"
                         );
                         counter_checkpoint_errors.increment(1);
                         metrics::counter!("certstream_worker_init_failures").increment(1);
@@ -919,6 +1223,27 @@ pub async fn run_static_ct_watcher(log: CtLog, ctx: WatcherContext) {
         start
     };
 
+    // The durable output's acknowledged position starts where this watcher
+    // does, so the contiguous prefix has something to grow from.
+    if let Some(sink) = &nats {
+        sink.acks.resume_at(&base_url, current_index);
+    }
+
+    // Tile fetches in flight, in index order, and the first entry index none
+    // of them covers. Both outlive a head refresh.
+    let mut queued: VecDeque<QueuedTile> = VecDeque::new();
+    let mut next_unqueued = current_index;
+    // How deep `queued` may grow. Tiles that fail at `fetch_concurrency` deep
+    // usually share a log's bandwidth too thinly to finish within the request
+    // timeout, so a failure halves the depth and each full round of successes
+    // adds one back.
+    let mut depth = fetch_concurrency;
+    let mut depth_successes = 0;
+    let mut last_slowdown: Option<std::time::Instant> = None;
+    // A checkpoint request sent while the drain keeps reading; the poll below
+    // uses its response instead of sending one.
+    let mut head_prefetch: Option<AbortOnDropHandle<reqwest::Result<CheckpointReply>>> = None;
+
     loop {
         if shutdown.is_cancelled() {
             info!(log = %log.description, "shutdown signal received (static CT)");
@@ -949,7 +1274,10 @@ pub async fn run_static_ct_watcher(log: CtLog, ctx: WatcherContext) {
             match fetch_sth_tree_size(&client, &sth_url, timeout, &log.description).await {
                 Ok(size) => full_tile_floor(size),
                 Err(SthError::RateLimited(retry_after_ms)) => {
-                    health.record_rate_limit_with_ms(config.unhealthy_threshold, retry_after_ms);
+                    queued.clear();
+                    next_unqueued = current_index;
+                    health.record_rate_limit(retry_after_ms);
+                    super::note_rate_limited(&rate_limiter);
                     metrics::counter!(
                         "certstream_ct_log_rate_limited_total",
                         "log" => log_name.clone(),
@@ -972,14 +1300,24 @@ pub async fn run_static_ct_watcher(log: CtLog, ctx: WatcherContext) {
                 }
             }
         } else {
-            match client.get(&checkpoint_url).timeout(timeout).send().await {
+            let sent = match head_prefetch.take() {
+                Some(prefetch) => match prefetch.await {
+                    Ok(sent) => sent,
+                    Err(e) if e.is_panic() => std::panic::resume_unwind(e.into_panic()),
+                    // Cancelled only when the runtime shuts down.
+                    Err(_) => continue,
+                },
+                None => fetch_checkpoint(&client, &checkpoint_url, timeout, &log.description).await,
+            };
+            match sent {
                 Ok(resp) => {
-                    let status = resp.status();
-                    if status.as_u16() == 429 {
-                        let retry_after_ms =
-                            super::normalize::parse_retry_after(resp.headers(), &log.description);
-                        health
-                            .record_rate_limit_with_ms(config.unhealthy_threshold, retry_after_ms);
+                    let status = resp.status;
+                    if let Some(retry_after_ms) = resp.retry_after_ms {
+                        // The queued tiles would hit the same limit.
+                        queued.clear();
+                        next_unqueued = current_index;
+                        health.record_rate_limit(retry_after_ms);
+                        super::note_rate_limited(&rate_limiter);
                         metrics::counter!(
                             "certstream_ct_log_rate_limited_total",
                             "log" => log_name.clone(),
@@ -1002,10 +1340,10 @@ pub async fn run_static_ct_watcher(log: CtLog, ctx: WatcherContext) {
                         sleep(health.get_backoff()).await;
                         continue;
                     }
-                    match resp.text().await {
+                    match resp.body {
                         Ok(text) => match parse_checkpoint(&text, &expected_origin) {
                             Some(cp) => {
-                                if !accept_checkpoint_signature(
+                                let sig = accept_checkpoint_signature(
                                     &text,
                                     &expected_origin,
                                     log.key.as_deref(),
@@ -1013,16 +1351,47 @@ pub async fn run_static_ct_watcher(log: CtLog, ctx: WatcherContext) {
                                     &log.description,
                                     &log_name,
                                     &source_id,
-                                ) {
+                                );
+                                verification.checkpoint_signature = sig.state;
+                                if !sig.accepted {
                                     health.record_failure(config.unhealthy_threshold);
                                     counter_checkpoint_errors.increment(1);
                                     sleep(health.get_backoff()).await;
                                     continue;
                                 }
+
+                                if let Some(reader) = &tile_reader {
+                                    match check_tree_consistency(
+                                        reader,
+                                        &mut last_verified_tree,
+                                        &cp,
+                                        &log_name,
+                                        &source_id,
+                                    )
+                                    .await
+                                    {
+                                        Ok(()) => {}
+                                        Err(e) => {
+                                            // A log that cannot prove it only
+                                            // appended is not one to keep
+                                            // reading from on this poll.
+                                            warn!(
+                                                log = %log.description,
+                                                error = %e,
+                                                "consistency verification failed; skipping this checkpoint"
+                                            );
+                                            health.record_failure(config.unhealthy_threshold);
+                                            sleep(health.get_backoff()).await;
+                                            continue;
+                                        }
+                                    }
+                                }
+
                                 if was_unhealthy {
                                     info!(log = %log.description, "health check passed (static CT), resuming");
                                 }
                                 health.record_success(config.healthy_threshold);
+                                last_checkpoint_root = cp.root_hash.clone();
                                 cp.tree_size
                             }
                             None => {
@@ -1090,8 +1459,16 @@ pub async fn run_static_ct_watcher(log: CtLog, ctx: WatcherContext) {
         }
         high_water_tree_size = raw_tree_size;
         let tree_size = raw_tree_size;
+        let head_polled = std::time::Instant::now();
 
-        if current_index >= tree_size {
+        let read_to = partial_tile_read_to(
+            tree_size,
+            partial_tile_wait,
+            &mut partial_tile_since,
+            std::time::Instant::now(),
+        );
+
+        if current_index >= read_to {
             // Keep the tracker current even when fully caught up so that /api/logs
             // shows the correct index/tree_size instead of 0/0 after a restart.
             tracker.update(
@@ -1101,364 +1478,667 @@ pub async fn run_static_ct_watcher(log: CtLog, ctx: WatcherContext) {
                 tree_size,
                 health.total_errors(),
             );
-            sleep(poll_interval).await;
+            behind_since = None;
+            sleep(super::idle_poll_delay(
+                poll_interval,
+                unchanged_polls,
+                super::STATIC_CT_IDLE_CEILING,
+            ))
+            .await;
+            unchanged_polls = unchanged_polls.saturating_add(1);
             continue;
         }
+        unchanged_polls = 0;
 
-        // Inner drain: fetch all available tiles before re-polling the
-        // checkpoint, pipelined `fetch_concurrency`-deep (each fetch still
-        // pays a token to the per-operator bucket, so the sustained request
-        // rate is unchanged). Tile geometry is deterministic from `tree_size`,
-        // so unlike get-entries there is no partial-response realignment —
-        // responses are simply processed in order.
-        'tile_loop: while current_index < tree_size && !shutdown.is_cancelled() {
-            use futures::StreamExt as _;
+        let now_secs = chrono::Utc::now().timestamp_millis() as f64 / 1000.0;
+        if current_index < tree_size {
+            behind_since.get_or_insert(now_secs);
+        }
+        if let Some(target) = super::catch_up_target(
+            config.max_catchup_lag_entries,
+            config.max_catchup_lag_secs,
+            current_index,
+            tree_size,
+            tail_start(tree_size, config.start_overlap_leaves),
+            super::catch_up_delay(now_secs, newest_read, behind_since),
+        ) {
+            super::note_skipped(&log_name, &source_id, current_index, target);
+            if let Some(sink) = &nats {
+                let log_key: Arc<str> = Arc::from(base_url.as_str());
+                sink.acks.record_skipped_range(&log_key, current_index, target);
+            }
+            current_index = target;
+            queued.clear();
+            next_unqueued = current_index;
+            state_manager.update_index(&base_url, current_index, tree_size);
+            tracker.update(
+                &base_url,
+                health.status(),
+                current_index,
+                tree_size,
+                health.total_errors(),
+            );
+        }
 
-            let end_tile = (tree_size.saturating_sub(1)) / 256;
-            let first_tile = current_index / 256;
-
-            let mut in_flight = futures::stream::iter((first_tile..=end_tile).map(|tile_index| {
-                let is_last_tile = tile_index == end_tile;
-                let entries_in_tile = if is_last_tile {
-                    let remainder = tree_size % 256;
-                    if remainder == 0 { 256 } else { remainder }
-                } else {
-                    256
-                };
-                let partial_width = if is_last_tile && entries_in_tile < 256 {
-                    entries_in_tile
-                } else {
-                    0
-                };
-                (tile_index, entries_in_tile, partial_width)
-            }))
-            .map(|(tile_index, entries_in_tile, partial_width)| {
-                let client = client.clone();
-                let limiter = rate_limiter.clone();
-                let desc = log.description.clone();
-                let url = tile_url(&base_url, 0, tile_index, partial_width);
-                async move {
-                    // Respect per-operator rate limit before making request
-                    if let Some(ref l) = limiter {
-                        l.tick().await;
-                    }
-                    let outcome = match client.get(&url).timeout(timeout).send().await {
-                        Ok(resp) => {
-                            let status = resp.status();
-                            if status.is_success() {
-                                match resp.bytes().await {
-                                    Ok(b) => super::FetchOutcome::Body(b),
-                                    Err(e) => super::FetchOutcome::Net(e.to_string()),
-                                }
-                            } else {
-                                let retry_after_ms = (status.as_u16() == 429).then(|| {
-                                    super::normalize::parse_retry_after(resp.headers(), &desc)
-                                });
-                                super::FetchOutcome::Http(status, retry_after_ms)
-                            }
-                        }
-                        Err(e) => super::FetchOutcome::Net(e.to_string()),
-                    };
-                    (tile_index, entries_in_tile, url, outcome)
-                }
-            })
-            .buffered(fetch_concurrency);
-
-            while let Some((tile_index, entries_in_tile, url, outcome)) = in_flight.next().await {
-                if shutdown.is_cancelled() {
+        // Drain: tiles are fetched `fetch_concurrency`-deep as spawned tasks
+        // (each fetch still pays a token to the per-operator bucket, so the
+        // sustained request rate is unchanged) and processed in order. Tile
+        // geometry is deterministic from `tree_size`, so unlike get-entries
+        // there is no partial-response realignment. When the head is due for
+        // a refresh the checkpoint is requested in the background and the
+        // drain goes on until it answers; the queue is kept across the poll,
+        // since its tiles lie below the old head and stay valid.
+        let mut keep_queue = false;
+        'tile_loop: while current_index < read_to && !shutdown.is_cancelled() {
+            if head_polled.elapsed() >= super::HEAD_REFRESH_EVERY {
+                if tree_size_source == TreeSizeSource::GetSth {
+                    keep_queue = true;
                     break 'tile_loop;
                 }
-                let is_last_tile = tile_index == end_tile;
+                match &head_prefetch {
+                    None => {
+                        let client = client.clone();
+                        let url = checkpoint_url.clone();
+                        let desc = log.description.clone();
+                        head_prefetch = Some(AbortOnDropHandle::new(tokio::spawn(async move {
+                            fetch_checkpoint(&client, &url, timeout, &desc).await
+                        })));
+                    }
+                    Some(prefetch) if prefetch.is_finished() => {
+                        keep_queue = true;
+                        break 'tile_loop;
+                    }
+                    Some(_) => {}
+                }
+            }
 
-                let raw_data = match outcome {
-                    super::FetchOutcome::Body(b) => b,
-                    super::FetchOutcome::Http(status, retry_after) => {
-                        if let Some(retry_after_ms) = retry_after {
-                            health.record_rate_limit_with_ms(
-                                config.unhealthy_threshold,
-                                retry_after_ms,
-                            );
-                            metrics::counter!(
-                                "certstream_ct_log_rate_limited_total",
-                                "log" => log_name.clone(),
-                                "source_id" => source_id.clone(),
-                                "log_type" => "static_ct"
-                            )
-                            .increment(1);
-                            debug!(log = %log.description, retry_after_ms, "rate limited by static CT log, backing off");
-                        } else {
-                            health.record_failure(config.unhealthy_threshold);
-                            debug!(log = %log.description, url = %url, status = %status, "tile fetch failed");
-                        }
-                        sleep(health.get_backoff()).await;
-                        break 'tile_loop;
-                    }
-                    super::FetchOutcome::Net(e) => {
-                        health.record_failure(config.unhealthy_threshold);
-                        debug!(log = %log.description, url = %url, error = %e, "failed to fetch tile");
-                        sleep(health.get_backoff()).await;
-                        break 'tile_loop;
-                    }
+            // Unknown (the first tile of a names-mode watcher) optimistically
+            // asks for names; a 404 settles it and the queue is rebuilt with
+            // data tiles.
+            let want_names = serves_names_tiles.unwrap_or(names_mode);
+            next_unqueued = next_unqueued.max(current_index);
+            while queued.len() < depth && next_unqueued < read_to {
+                let tile_index = next_unqueued / 256;
+                let entries_in_tile = ((tile_index + 1) * 256).min(read_to) - tile_index * 256;
+                let partial_width = if entries_in_tile < 256 { entries_in_tile } else { 0 };
+                let url = if want_names {
+                    crate::ct::names_tiles::names_tile_url(&base_url, tile_index, partial_width)
+                } else {
+                    tile_url(&base_url, 0, tile_index, partial_width)
                 };
+                let fetch = spawn_tile_fetch(&client, &rate_limiter, &url, timeout, &log.description);
+                queued.push_back(QueuedTile {
+                    tile_index,
+                    entries_in_tile,
+                    url,
+                    requested_at: std::time::Instant::now(),
+                    fetch,
+                });
+                next_unqueued = tile_index * 256 + entries_in_tile;
+            }
 
-                health.record_success(config.healthy_threshold);
-                counter_tiles.increment(1);
+            let Some(QueuedTile {
+                tile_index,
+                entries_in_tile,
+                url,
+                requested_at,
+                fetch,
+            }) = queued.pop_front()
+            else {
+                break 'tile_loop;
+            };
+            let outcome = match fetch.await {
+                Ok(outcome) => outcome,
+                Err(e) if e.is_panic() => std::panic::resume_unwind(e.into_panic()),
+                Err(_) => break 'tile_loop,
+            };
+            if shutdown.is_cancelled() {
+                break 'tile_loop;
+            }
+            // Where this tile ends, as scheduled; a later head may extend a
+            // partial tile, but this fetch holds only `entries_in_tile`.
+            let tile_end = tile_index * 256 + entries_in_tile;
 
-                // Decompression (up to 16 MiB) + tile parsing is
-                // pure CPU with no yield points — run it on the
-                // blocking pool so concurrent catch-up across many
-                // watchers doesn't starve the async runtime.
-                let leaves = match tokio::task::spawn_blocking(move || {
-                    let data: Bytes = match decompress_tile(&raw_data) {
-                        // Not gzip (or decode failure): content is
-                        // the response body as-is — reuse it.
-                        Cow::Borrowed(_) => raw_data,
-                        Cow::Owned(v) => Bytes::from(v),
-                    };
-                    parse_tile_leaves(data)
+            let fetched = match outcome {
+                super::FetchOutcome::Body(b) => Ok(b),
+                super::FetchOutcome::Http(status, _)
+                    if serves_names_tiles.is_none() && status.as_u16() == 404 =>
+                {
+                    info!(
+                        log = %log.description,
+                        "log does not serve names tiles; using data tiles"
+                    );
+                    serves_names_tiles = Some(false);
+                    queued.clear();
+                    next_unqueued = current_index;
+                    continue;
+                }
+                super::FetchOutcome::Http(_, Some(retry_after_ms)) => {
+                    health.record_rate_limit(retry_after_ms);
+                    super::note_rate_limited(&rate_limiter);
+                    metrics::counter!(
+                        "certstream_ct_log_rate_limited_total",
+                        "log" => log_name.clone(),
+                        "source_id" => source_id.clone(),
+                        "log_type" => "static_ct"
+                    )
+                    .increment(1);
+                    debug!(log = %log.description, retry_after_ms, "rate limited by static CT log, backing off");
+                    sleep(health.get_backoff()).await;
+                    break 'tile_loop;
+                }
+                super::FetchOutcome::Http(status, None) => Err(format!("HTTP {status}")),
+                super::FetchOutcome::Net(e) => Err(e),
+            };
+            let raw_data = match fetched {
+                Ok(b) => {
+                    super::note_success(&rate_limiter);
+                    if depth < fetch_concurrency {
+                        depth_successes += 1;
+                        if depth_successes >= depth {
+                            depth += 1;
+                            depth_successes = 0;
+                        }
+                    }
+                    b
+                }
+                Err(e) => {
+                    debug!(log = %log.description, url = %url, error = %e, depth, "failed to fetch tile");
+                    // Tiles requested before the last slowdown were in flight
+                    // alongside the one that caused it and often fail with it;
+                    // only a tile requested since then is a new failure.
+                    if last_slowdown.is_none_or(|at| requested_at > at) {
+                        depth = (depth / 2).max(1);
+                        last_slowdown = Some(std::time::Instant::now());
+                        health.record_failure(config.unhealthy_threshold);
+                        sleep(health.get_backoff()).await;
+                    }
+                    depth_successes = 0;
+                    if entries_in_tile < 256 {
+                        // A log may delete a partial tile once the full one is
+                        // published; rebuild the queue from the current head.
+                        queued.clear();
+                        next_unqueued = current_index;
+                    } else {
+                        // Only this tile is fetched again; the rest keep downloading.
+                        queued.push_front(QueuedTile {
+                            tile_index,
+                            entries_in_tile,
+                            fetch: spawn_tile_fetch(&client, &rate_limiter, &url, timeout, &log.description),
+                            url,
+                            requested_at: std::time::Instant::now(),
+                        });
+                    }
+                    if !health.is_healthy() {
+                        keep_queue = true;
+                        break 'tile_loop;
+                    }
+                    continue;
+                }
+            };
+
+            health.record_success(config.healthy_threshold);
+            counter_tiles.increment(1);
+
+            if want_names {
+                if serves_names_tiles.is_none() {
+                    info!(log = %log.description, "reading names tiles (unauthenticated)");
+                    serves_names_tiles = Some(true);
+                }
+
+                let tile_start_index = tile_index * 256;
+                let skip = current_index.saturating_sub(tile_start_index) as usize;
+                let slots = match tokio::task::spawn_blocking(move || {
+                    crate::ct::names_tiles::parse_names_tile(raw_data)
                 })
                 .await
                 {
                     Ok(v) => v,
-                    // Re-raise worker panics so the supervisor's
-                    // catch_unwind recovery path still fires.
                     Err(e) if e.is_panic() => std::panic::resume_unwind(e.into_panic()),
-                    // Cancelled (runtime shutdown) — bail out quietly.
                     Err(_) => break 'tile_loop,
                 };
 
-                // Static-CT-API rc.1: a tile must contain exactly
-                // `entries_in_tile` leaves (256 for full, partial
-                // width for the last). Mismatches indicate either
-                // a corrupt fetch (truncated body) or a server
-                // serving stale partials — drop the tile and
-                // retry rather than emitting partial data.
-                if (leaves.len() as u64) != entries_in_tile {
+                // A names tile holds one line per entry of the equivalent
+                // data tile. A short tile means a truncated fetch or a
+                // stale partial; advancing over it would skip entries that
+                // were never read.
+                if (slots.len() as u64) != entries_in_tile {
                     warn!(
                         log = %log.description,
                         tile = tile_index,
-                        got = leaves.len(),
+                        got = slots.len(),
                         expected = entries_in_tile,
-                        partial = is_last_tile && entries_in_tile < 256,
-                        "tile leaf count mismatch; skipping"
+                        "names tile entry count mismatch; skipping"
                     );
-                    metrics::counter!(
-                        "certstream_static_ct_tile_width_mismatch",
-                        "log" => log_name.clone(),
-                        "source_id" => source_id.clone()
-                    )
-                    .increment(1);
                     health.record_failure(config.unhealthy_threshold);
                     sleep(health.get_backoff()).await;
                     break 'tile_loop;
                 }
 
-                let tile_start_index = tile_index * 256;
-                let offset_in_tile = if current_index > tile_start_index {
-                    (current_index - tile_start_index) as usize
-                } else {
-                    0
-                };
-
-                // Pre-warm the issuer cache for unique chain fingerprints
-                // across this tile slice. Two safeties on top of the H-3 fix:
-                //   1. Concurrency cap (`MAX_INFLIGHT_ISSUER_FETCHES`) so a
-                //      tile with a huge chain count can't fan out into 65K
-                //      concurrent HTTP requests to the operator's /issuer/
-                //      endpoint — that bypasses the per-operator rate limiter
-                //      and triggers IP bans / 429-storms.
-                //   2. Per-fingerprint cache skip: only fetch what we don't
-                //      already have, since the cache is now shared across
-                //      all watchers and common roots (R10, ISRG X1) cache
-                //      across logs.
-                //
-                // Chain certs are only consumed by the `full` stream, so
-                // skip the issuer fetches entirely when it's disabled.
-                if streams.full {
-                    use futures::stream::{self, StreamExt};
-                    use std::collections::HashSet;
-                    const MAX_INFLIGHT_ISSUER_FETCHES: usize = 16;
-
-                    let unique_fps: HashSet<[u8; 32]> = leaves
-                        .iter()
-                        .skip(offset_in_tile)
-                        .flat_map(|l| l.chain_fingerprints.iter().copied())
-                        .filter(|fp| issuer_cache.get(fp).is_none())
-                        .collect();
-                    if !unique_fps.is_empty() {
-                        stream::iter(unique_fps)
-                            .for_each_concurrent(MAX_INFLIGHT_ISSUER_FETCHES, |fp| {
-                                let client = client.clone();
-                                let base_url = base_url.clone();
-                                let issuer_cache = issuer_cache.clone();
-                                async move {
-                                    let _ = fetch_issuer(
-                                        &client,
-                                        &base_url,
-                                        &fp,
-                                        &issuer_cache,
-                                        timeout,
-                                        issuer_parse_opts,
-                                    )
-                                    .await;
-                                }
-                            })
-                            .await;
+                // `skip` counts entry slots, so the parser has to keep an
+                // empty slot for every line it could not use.
+                for entry in slots.into_iter().skip(skip).flatten() {
+                    if !dedup.is_new(&crate::ct::names_tiles::dedup_key(&entry)) {
+                        continue;
                     }
+                    counter_entries_parsed.increment(1);
+                    crate::ct::broadcast_names(&entry, &tx, &stats, &counter_messages);
                 }
 
-                let leaf_count = leaves.len();
+                current_index = tile_start_index + entries_in_tile;
+                state_manager.update_index(&base_url, current_index, tree_size);
+                tracker.update(
+                    &base_url,
+                    health.status(),
+                    current_index,
+                    tree_size,
+                    health.total_errors(),
+                );
+                continue;
+            }
 
-                // X.509 parse + hashing for a whole tile slice is
-                // pure CPU — run it on the blocking pool (same
-                // rationale as the decompress hop above). One hop
-                // amortised over up to 256 leaves.
-                let job_dedup = Arc::clone(&dedup);
-                let job_tx = tx.clone();
-                let job_cache = Arc::clone(&cache);
-                let job_stats = Arc::clone(&stats);
-                let job_streams = Arc::clone(&streams);
-                let job_source = Arc::clone(&source);
-                let job_issuer_cache = Arc::clone(&issuer_cache);
-                let job_counter_messages = counter_messages.clone();
-                let job_counter_parse_failures = counter_parse_failures.clone();
-                let job_counter_entries_parsed = counter_entries_parsed.clone();
-                let job_counter_leaf_index_mismatch = counter_leaf_index_mismatch.clone();
-                let job_log_name = log_name.clone();
-                let job_base_url = base_url.clone();
-                let job_state_manager = Arc::clone(&state_manager);
-                let job_tracker = Arc::clone(&tracker);
-                let job_health = Arc::clone(&health);
-                let full_stream_enabled = streams.full;
-                // Identical for every leaf in the tile — format once.
-                let tile_cert_link =
-                    format!("{}/tile/data/{}", base_url, encode_tile_path(tile_index));
-                let join = tokio::task::spawn_blocking(move || {
-                    for (i, leaf) in leaves.into_iter().enumerate().skip(offset_in_tile) {
-                        let cert_index = tile_start_index + i as u64;
+            // Decompression (up to 16 MiB) + tile parsing is
+            // pure CPU with no yield points — run it on the
+            // blocking pool so concurrent catch-up across many
+            // watchers doesn't starve the async runtime.
+            let leaves = match tokio::task::spawn_blocking(move || {
+                let data: Bytes = match decompress_tile(&raw_data) {
+                    // Not gzip (or decode failure): content is
+                    // the response body as-is — reuse it.
+                    Cow::Borrowed(_) => raw_data,
+                    Cow::Owned(v) => Bytes::from(v),
+                };
+                parse_tile_leaves(data)
+            })
+            .await
+            {
+                Ok(v) => v,
+                // Re-raise worker panics so the supervisor's
+                // catch_unwind recovery path still fires.
+                Err(e) if e.is_panic() => std::panic::resume_unwind(e.into_panic()),
+                // Cancelled (runtime shutdown) — bail out quietly.
+                Err(_) => break 'tile_loop,
+            };
 
-                        // Static-CT-API rc.1: when the log populates
-                        // the leaf_index SCT extension, it must equal
-                        // the entry's tile-derived index. Mismatches
-                        // are integrity violations (or operator bugs)
-                        // — count them but continue with our index,
-                        // which is grounded in tile coordinates.
-                        if let Some(li) = leaf.leaf_index
-                            && li != cert_index
-                        {
-                            warn!(
-                                log = %job_log_name,
-                                expected = cert_index,
-                                got = li,
-                                "leaf_index extension disagrees with tile-derived index"
-                            );
-                            job_counter_leaf_index_mismatch.increment(1);
-                        }
+            // Static-CT-API rc.1: a tile must contain exactly
+            // `entries_in_tile` leaves (256 for full, partial
+            // width for the last). Mismatches indicate either
+            // a corrupt fetch (truncated body) or a server
+            // serving stale partials — drop the tile and
+            // retry rather than emitting partial data.
+            if (leaves.len() as u64) != entries_in_tile {
+                warn!(
+                    log = %log.description,
+                    tile = tile_index,
+                    got = leaves.len(),
+                    expected = entries_in_tile,
+                    partial = entries_in_tile < 256,
+                    "tile leaf count mismatch; skipping"
+                );
+                metrics::counter!(
+                    "certstream_static_ct_tile_width_mismatch",
+                    "log" => log_name.clone(),
+                    "source_id" => source_id.clone()
+                )
+                .increment(1);
+                health.record_failure(config.unhealthy_threshold);
+                sleep(health.get_backoff()).await;
+                break 'tile_loop;
+            }
 
-                        let parsed = match parse_certificate_with_options(
-                            &leaf.cert_der,
-                            leaf_parse_opts,
-                        ) {
-                            Some(p) => p,
-                            None => {
-                                debug!(log = %job_log_name, index = cert_index, "skipped unparseable cert (static CT)");
-                                job_counter_parse_failures.increment(1);
-                                continue;
-                            }
-                        };
+            let tile_start_index = tile_index * 256;
 
-                        job_counter_entries_parsed.increment(1);
-
-                        if !job_dedup.is_new(&parsed.sha256_raw) {
-                            continue;
-                        }
-
-                        let seen = chrono::Utc::now().timestamp_millis() as f64 / 1000.0;
-                        // Chain certs are only serialized by the `full`
-                        // stream; the cache hands back pre-parsed
-                        // Arc<ChainCert>s, so this is a refcount bump
-                        // per issuer instead of a re-parse per leaf.
-                        let chain: Vec<Arc<ChainCert>> = if full_stream_enabled {
-                            leaf.chain_fingerprints
-                                .iter()
-                                // Pre-warm above already issued a concurrent
-                                // fetch round populating the cache; here we
-                                // just read it. If the pre-warm failed for
-                                // this fp, skip rather than re-issuing a
-                                // serial network round-trip on the hot path.
-                                .filter_map(|fp| job_issuer_cache.get(fp).flatten())
-                                .collect()
-                        } else {
-                            Vec::new()
-                        };
-
-                        let update_type = if leaf.is_precert {
-                            Cow::Borrowed("PrecertLogEntry")
-                        } else {
-                            Cow::Borrowed("X509LogEntry")
-                        };
-
-                        // Issue #2: wrap in Arc once; share between CachedCert and CertificateData.
-                        let leaf_arc = Arc::new(parsed);
-                        let cached = build_cached_cert(
-                            Arc::clone(&leaf_arc),
-                            seen,
-                            Arc::clone(&job_source),
-                            cert_index,
-                        );
-                        let msg = CertificateMessage {
-                            message_type: Cow::Borrowed("certificate_update"),
-                            data: CertificateData {
-                                update_type,
-                                leaf_cert: leaf_arc,
-                                chain: if chain.is_empty() { None } else { Some(chain) },
-                                cert_index,
-                                cert_link: tile_cert_link.clone(),
-                                seen,
-                                submission_timestamp: leaf.submission_timestamp as f64 / 1000.0,
-                                source: Arc::clone(&job_source),
-                            },
-                        };
-                        broadcast_cert(
-                            msg,
-                            &job_tx,
-                            &job_cache,
-                            cached,
-                            &job_stats,
-                            &job_counter_messages,
-                            &job_streams,
-                        );
+            // Inclusion: prove the entries about to be broadcast are the
+            // ones the signed tree holds at those indexes. Done before the
+            // broadcast, so a tile that cannot be proven is never emitted.
+            if merkle_mode.checks_inclusion()
+                && let Some(reader) = &tile_reader
+            {
+                let claims: Vec<(u64, Bytes)> = leaves
+                    .iter()
+                    .enumerate()
+                    .map(|(i, leaf)| {
+                        (tile_start_index + i as u64, leaf.timestamped_entry.clone())
+                    })
+                    .collect();
+                let reader = Arc::clone(reader);
+                let root = match crate::ct::merkle::parse_root_hash(&last_checkpoint_root) {
+                    Ok(h) => h,
+                    Err(e) => {
+                        warn!(log = %log.description, error = %e, "cannot verify inclusion");
+                        break 'tile_loop;
                     }
-
-                    // Checkpoint INSIDE the job: if the supervisor's
-                    // select! drops the watcher future at the
-                    // `join.await` below (shutdown), the detached
-                    // blocking task still runs to completion — the
-                    // broadcasts above and this index persist stay
-                    // atomic, so a restart doesn't replay the tile.
-                    let next_index = ((tile_index + 1) * 256).min(tree_size);
-                    job_state_manager.update_index(&job_base_url, next_index, tree_size);
-                    job_tracker.update(
-                        &job_base_url,
-                        job_health.status(),
-                        next_index,
-                        tree_size,
-                        job_health.total_errors(),
-                    );
-                });
-                match join.await {
-                    Ok(()) => {}
+                };
+                let verdict = tokio::task::spawn_blocking(move || {
+                    crate::ct::merkle::verify_inclusion(&reader, tree_size, root, &claims)
+                })
+                .await;
+                let verdict = match verdict {
+                    Ok(v) => v,
                     Err(e) if e.is_panic() => std::panic::resume_unwind(e.into_panic()),
                     Err(_) => break 'tile_loop,
+                };
+                match verdict {
+                    crate::ct::merkle::Verdict::Verified => {
+                        metrics::counter!(
+                            "certstream_static_ct_inclusion_verified",
+                            "log" => log_name.clone(),
+                            "source_id" => source_id.clone()
+                        )
+                        .increment(leaves.len() as u64);
+                        verification.inclusion =
+                            crate::models::VerificationState::Verified;
+                    }
+                    // The tree could not be read, which is not evidence
+                    // against the tile. Deliver it saying so, rather than
+                    // dropping data every time the log rate-limits us or
+                    // moves past a partial tile.
+                    crate::ct::merkle::Verdict::Unavailable(reason) => {
+                        metrics::counter!(
+                            "certstream_static_ct_inclusion_unavailable",
+                            "log" => log_name.clone(),
+                            "source_id" => source_id.clone()
+                        )
+                        .increment(1);
+                        debug!(
+                            log = %log.description,
+                            tile = tile_index,
+                            reason = %reason,
+                            "inclusion proof unavailable"
+                        );
+                        verification.inclusion =
+                            crate::models::VerificationState::Unverified;
+                    }
+                    crate::ct::merkle::Verdict::Mismatch(reason) => {
+                        warn!(
+                            log = %log.description,
+                            tile = tile_index,
+                            error = %reason,
+                            "tile does not match the signed tree; dropping it"
+                        );
+                        metrics::counter!(
+                            "certstream_static_ct_inclusion_failed",
+                            "log" => log_name.clone(),
+                            "source_id" => source_id.clone()
+                        )
+                        .increment(1);
+                        health.record_failure(config.unhealthy_threshold);
+                        sleep(health.get_backoff()).await;
+                        break 'tile_loop;
+                    }
+                }
+            }
+
+            let offset_in_tile = if current_index > tile_start_index {
+                (current_index - tile_start_index) as usize
+            } else {
+                0
+            };
+
+            // Pre-warm the issuer cache for unique chain fingerprints
+            // across this tile slice. Two safeties on top of the H-3 fix:
+            //   1. Concurrency cap (`MAX_INFLIGHT_ISSUER_FETCHES`) so a
+            //      tile with a huge chain count can't fan out into 65K
+            //      concurrent HTTP requests to the operator's /issuer/
+            //      endpoint — that bypasses the per-operator rate limiter
+            //      and triggers IP bans / 429-storms.
+            //   2. Per-fingerprint cache skip: only fetch what we don't
+            //      already have, since the cache is now shared across
+            //      all watchers and common roots (R10, ISRG X1) cache
+            //      across logs.
+            //
+            // Chain certs are only consumed by the `full` stream, so
+            // skip the issuer fetches entirely when it's disabled.
+            if streams.full {
+                use futures::stream::{self, StreamExt};
+                use std::collections::HashSet;
+                const MAX_INFLIGHT_ISSUER_FETCHES: usize = 16;
+
+                let unique_fps: HashSet<[u8; 32]> = leaves
+                    .iter()
+                    .skip(offset_in_tile)
+                    .flat_map(|l| l.chain_fingerprints.iter().copied())
+                    .filter(|fp| issuer_cache.get(fp).is_none())
+                    .collect();
+                if !unique_fps.is_empty() {
+                    stream::iter(unique_fps)
+                        .for_each_concurrent(MAX_INFLIGHT_ISSUER_FETCHES, |fp| {
+                            let client = client.clone();
+                            let base_url = base_url.clone();
+                            let issuer_cache = issuer_cache.clone();
+                            async move {
+                                let _ = fetch_issuer(
+                                    &client,
+                                    &base_url,
+                                    &fp,
+                                    &issuer_cache,
+                                    timeout,
+                                    issuer_parse_opts,
+                                )
+                                .await;
+                            }
+                        })
+                        .await;
+                }
+            }
+
+            let leaf_count = leaves.len();
+
+            // X.509 parse + hashing for a whole tile slice is
+            // pure CPU — run it on the blocking pool (same
+            // rationale as the decompress hop above). One hop
+            // amortised over up to 256 leaves.
+            let job_dedup = Arc::clone(&dedup);
+            let job_tx = tx.clone();
+            let job_cache = Arc::clone(&cache);
+            let job_stats = Arc::clone(&stats);
+            let job_streams = Arc::clone(&streams);
+            let job_retain_leaf = filters.active();
+            let job_verification = verification;
+            let job_source = Arc::clone(&source);
+            let job_issuer_cache = Arc::clone(&issuer_cache);
+            let job_counter_messages = counter_messages.clone();
+            let job_counter_parse_failures = counter_parse_failures.clone();
+            let job_counter_entries_parsed = counter_entries_parsed.clone();
+            let job_counter_leaf_index_mismatch = counter_leaf_index_mismatch.clone();
+            let job_log_name = log_name.clone();
+            let job_base_url = base_url.clone();
+            let job_state_manager = Arc::clone(&state_manager);
+            let job_tracker = Arc::clone(&tracker);
+            let job_health = Arc::clone(&health);
+            let full_stream_enabled = streams.full;
+            // Identical for every leaf in the tile — format once.
+            let tile_cert_link =
+                format!("{}/tile/data/{}", base_url, encode_tile_path(tile_index));
+            let job_durable = nats.is_some();
+            let job_nats_subject = nats_subject.clone().unwrap_or_default();
+            let job_log_url: Arc<str> = Arc::from(base_url.as_str());
+            let job_log_key = log_id_for_msgs.clone();
+            let join = tokio::task::spawn_blocking(move || {
+                let mut newest_submission = 0.0f64;
+                let mut durable: Vec<crate::nats::Record> = Vec::new();
+                let mut skipped: Vec<u64> = Vec::new();
+                let targets = crate::ct::BroadcastTargets {
+                    tx: &job_tx,
+                    cache: &job_cache,
+                    stats: &job_stats,
+                    messages_counter: &job_counter_messages,
+                    streams: &job_streams,
+                    retain_leaf: job_retain_leaf,
+                };
+                for (i, leaf) in leaves.into_iter().enumerate().skip(offset_in_tile) {
+                    let cert_index = tile_start_index + i as u64;
+
+                    // Static-CT-API rc.1: when the log populates
+                    // the leaf_index SCT extension, it must equal
+                    // the entry's tile-derived index. Mismatches
+                    // are integrity violations (or operator bugs)
+                    // — count them but continue with our index,
+                    // which is grounded in tile coordinates.
+                    if let Some(li) = leaf.leaf_index
+                        && li != cert_index
+                    {
+                        warn!(
+                            log = %job_log_name,
+                            expected = cert_index,
+                            got = li,
+                            "leaf_index extension disagrees with tile-derived index"
+                        );
+                        job_counter_leaf_index_mismatch.increment(1);
+                    }
+
+                    let parsed = match parse_certificate_with_options(
+                        &leaf.cert_der,
+                        leaf_parse_opts,
+                    ) {
+                        Some(p) => p,
+                        None => {
+                            debug!(log = %job_log_name, index = cert_index, "skipped unparseable cert (static CT)");
+                            job_counter_parse_failures.increment(1);
+                            // Nothing will ever be published for this
+                            // index, so settle it or the durable position
+                            // stops here.
+                            skipped.push(cert_index);
+                            continue;
+                        }
+                    };
+
+                    job_counter_entries_parsed.increment(1);
+
+                    let is_new = job_dedup.is_new(&parsed.sha256_raw);
+                    if !is_new && !job_durable {
+                        continue;
+                    }
+
+                    let seen = chrono::Utc::now().timestamp_millis() as f64 / 1000.0;
+                    newest_submission =
+                        newest_submission.max(leaf.submission_timestamp as f64 / 1000.0);
+                    // Chain certs are only serialized by the `full`
+                    // stream; the cache hands back pre-parsed
+                    // Arc<ChainCert>s, so this is a refcount bump
+                    // per issuer instead of a re-parse per leaf.
+                    let chain: Vec<Arc<ChainCert>> = if is_new && full_stream_enabled {
+                        leaf.chain_fingerprints
+                            .iter()
+                            // Pre-warm above already issued a concurrent
+                            // fetch round populating the cache; here we
+                            // just read it. If the pre-warm failed for
+                            // this fp, skip rather than re-issuing a
+                            // serial network round-trip on the hot path.
+                            .filter_map(|fp| job_issuer_cache.get(fp).flatten())
+                            .collect()
+                    } else {
+                        Vec::new()
+                    };
+
+                    let update_type = if leaf.is_precert {
+                        Cow::Borrowed("PrecertLogEntry")
+                    } else {
+                        Cow::Borrowed("X509LogEntry")
+                    };
+
+                    // Wrapped once and shared with the cache entry.
+                    let leaf_arc = Arc::new(parsed);
+                    let cached = build_cached_cert(
+                        Arc::clone(&leaf_arc),
+                        seen,
+                        Arc::clone(&job_source),
+                        cert_index,
+                    );
+                    let msg = CertificateMessage {
+                        message_type: Cow::Borrowed("certificate_update"),
+                        data: CertificateData {
+                            update_type,
+                            leaf_cert: leaf_arc,
+                            chain: if chain.is_empty() { None } else { Some(chain) },
+                            cert_index,
+                            cert_link: tile_cert_link.clone(),
+                            seen,
+                            submission_timestamp: leaf.submission_timestamp as f64 / 1000.0,
+                            source: Arc::clone(&job_source),
+                            verification: job_verification,
+                        },
+                    };
+                    // Published before the live dedup is applied. Dedup
+                    // collapses one certificate seen in several logs, but
+                    // a durable record is addressed by (log_id, index) —
+                    // each log's entry is a distinct record, and dropping
+                    // the second one would leave a permanent hole in that
+                    // log's position. JetStream deduplicates identical
+                    // republishes by message id.
+                    if job_durable {
+                        match msg.to_v2_json() {
+                            Ok(json) => durable.push(crate::nats::Record {
+                                log_url: Arc::clone(&job_log_url),
+                                msg_id: format!("{job_log_key}:{cert_index}"),
+                                index: cert_index,
+                                subject: job_nats_subject.clone(),
+                                payload: bytes::Bytes::from(json),
+                            }),
+                            Err(_) => skipped.push(cert_index),
+                        }
+                    }
+
+                    if is_new {
+                        broadcast_cert(msg, cached, &targets);
+                    }
                 }
 
-                current_index = ((tile_index + 1) * 256).min(tree_size);
+                // Checkpoint INSIDE the job: if the supervisor's
+                // select! drops the watcher future at the
+                // `join.await` below (shutdown), the detached
+                // blocking task still runs to completion — the
+                // broadcasts above and this index persist stay
+                // atomic, so a restart doesn't replay the tile.
+                crate::ct::record_ingest_delay(
+                    &job_log_name,
+                    newest_submission,
+                    chrono::Utc::now().timestamp_millis() as f64 / 1000.0,
+                );
 
-                debug!(log = %log.description, tile = tile_index, leaves = leaf_count, "processed static CT tile");
+                job_state_manager.update_index(&job_base_url, tile_end, tree_size);
+                job_tracker.update(
+                    &job_base_url,
+                    job_health.status(),
+                    tile_end,
+                    tree_size,
+                    job_health.total_errors(),
+                );
+                (durable, skipped, newest_submission)
+            });
+            match join.await {
+                Ok((durable, skipped, newest_submission)) => {
+                    if newest_submission > 0.0 {
+                        newest_read = Some(newest_submission);
+                    }
+                    // Queued after the broadcast, awaited before the next
+                    // tile: under `on_full: block` this is where ingest
+                    // slows down to match durable storage.
+                    if let Some(sink) = &nats {
+                        let log_key: Arc<str> = Arc::from(base_url.as_str());
+                        for index in skipped {
+                            sink.acks.record_skipped(&log_key, index);
+                        }
+                        for record in durable {
+                            sink.publish(record).await;
+                        }
+                    }
+                }
+                Err(e) if e.is_panic() => std::panic::resume_unwind(e.into_panic()),
+                Err(_) => break 'tile_loop,
             }
+
+            current_index = tile_end;
+
+            debug!(log = %log.description, tile = tile_index, leaves = leaf_count, "processed static CT tile");
+        }
+        if !keep_queue {
+            queued.clear();
+            next_unqueued = current_index;
         }
 
-        if current_index >= tree_size {
+        if current_index >= read_to {
+            behind_since = None;
             sleep(poll_interval).await;
         }
     }
@@ -1467,6 +2147,40 @@ pub async fn run_static_ct_watcher(log: CtLog, ctx: WatcherContext) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_partial_tile_is_held_back_until_it_fills_or_the_wait_ends() {
+        use std::time::Instant;
+        let wait = Duration::from_secs(60);
+        let t0 = Instant::now();
+        let mut since = None;
+
+        // Tile 3 holds 40 entries: read the three full tiles and wait.
+        assert_eq!(partial_tile_read_to(808, wait, &mut since, t0), 768);
+        let t30 = t0 + Duration::from_secs(30);
+        assert_eq!(partial_tile_read_to(850, wait, &mut since, t30), 768);
+
+        // The wait ends: the partial tile is read, and a new wait begins.
+        let t60 = t0 + Duration::from_secs(60);
+        assert_eq!(partial_tile_read_to(870, wait, &mut since, t60), 870);
+        let t61 = t0 + Duration::from_secs(61);
+        assert_eq!(partial_tile_read_to(871, wait, &mut since, t61), 768);
+
+        // A full tile is read at once, and the next partial one waits afresh.
+        let t62 = t0 + Duration::from_secs(62);
+        assert_eq!(partial_tile_read_to(1024, wait, &mut since, t62), 1024);
+        assert_eq!(partial_tile_read_to(1030, wait, &mut since, t62), 1024);
+        assert_eq!(partial_tile_read_to(1031, wait, &mut since, t0 + Duration::from_secs(121)), 1024);
+        assert_eq!(partial_tile_read_to(1031, wait, &mut since, t0 + Duration::from_secs(123)), 1031);
+    }
+
+    #[test]
+    fn a_zero_wait_reads_partial_tiles_at_once() {
+        let mut since = None;
+        let now = std::time::Instant::now();
+        assert_eq!(partial_tile_read_to(808, Duration::ZERO, &mut since, now), 808);
+        assert!(since.is_none());
+    }
 
     #[test]
     fn test_tail_start_seeds_overlap_behind_head() {
@@ -1645,11 +2359,10 @@ mod tests {
         assert_eq!(cache.get(&fp).unwrap().unwrap().serial_number, "new");
     }
 
-    /// Regression for #6: pre-1.5.0 each leaf in the per-tile loop went
-    /// through `fetch_issuer(...).await` even after the pre-warm `join_all`
-    /// populated the cache. The per-leaf path now reads
-    /// `issuer_cache.get(fp)` directly, so for any one fingerprint we hit
-    /// the network *at most once* per cache lifetime.
+    /// One fingerprint costs at most one network fetch per cache lifetime.
+    /// The per-leaf path reads the cache directly; calling `fetch_issuer` per
+    /// leaf instead would spend an HTTP request per chain entry per leaf even
+    /// with the value already cached.
     #[tokio::test]
     async fn issuer_fetch_hits_network_at_most_once_per_fingerprint() {
         use std::net::SocketAddr;
@@ -1732,9 +2445,7 @@ mod tests {
         assert_eq!(
             counter.load(Ordering::SeqCst),
             1,
-            "second fetch_issuer with cached fp must NOT hit the network — \
-             pre-1.5.0 the per-leaf hot loop burned an HTTP request per chain \
-             entry per leaf even when the cache had the value"
+            "a second fetch_issuer for a cached fingerprint must not hit the network"
         );
 
         let fp2 = [0xcd; 32];
@@ -1952,9 +2663,9 @@ mod tests {
 
     #[test]
     fn test_parse_tile_leaves_long_chain_recovers_full_count() {
-        // Regression: the chain field is `Fingerprint<0..2^16-1>` — a byte-length
-        // prefix, not a fingerprint count. A pre-1.4 bug treated the prefix as
-        // a count, consuming subsequent leaves' bytes as fingerprint data.
+        // The chain field is `Fingerprint<0..2^16-1>`: a byte-length prefix,
+        // not a fingerprint count. Reading it as a count consumes the
+        // following leaves' bytes as fingerprint data.
         let chain: Vec<[u8; 32]> = (0..64).map(|i| [i as u8; 32]).collect();
         let mut data = Vec::new();
         data.extend_from_slice(&build_x509_entry(1, b"a", &chain));
@@ -2201,7 +2912,7 @@ mod tests {
     #[test]
     fn accept_enforce_rejects_failed_signature() {
         let tampered = WILLOW_CHECKPOINT.replace("1237717073", "1237717074");
-        let accepted = accept_checkpoint_signature(
+        let outcome = accept_checkpoint_signature(
             &tampered,
             WILLOW_ORIGIN,
             Some(WILLOW_KEY_B64),
@@ -2210,13 +2921,13 @@ mod tests {
             "test-log",
             "src-1",
         );
-        assert!(!accepted, "enforce mode must reject an invalid signature");
+        assert!(!outcome.accepted, "enforce mode must reject an invalid signature");
     }
 
     #[test]
     fn accept_warn_accepts_failed_signature() {
         let tampered = WILLOW_CHECKPOINT.replace("1237717073", "1237717074");
-        let accepted = accept_checkpoint_signature(
+        let outcome = accept_checkpoint_signature(
             &tampered,
             WILLOW_ORIGIN,
             Some(WILLOW_KEY_B64),
@@ -2225,13 +2936,13 @@ mod tests {
             "test-log",
             "src-1",
         );
-        assert!(accepted, "warn mode must accept even an invalid signature");
+        assert!(outcome.accepted, "warn mode must accept even an invalid signature");
     }
 
     #[test]
     fn accept_enforce_accepts_unverifiable() {
         // No key → unverifiable → accepted even under enforce (can't verify is not forgery).
-        let accepted = accept_checkpoint_signature(
+        let outcome = accept_checkpoint_signature(
             WILLOW_CHECKPOINT,
             WILLOW_ORIGIN,
             None,
@@ -2241,14 +2952,14 @@ mod tests {
             "src-1",
         );
         assert!(
-            accepted,
+            outcome.accepted,
             "enforce must still accept an unverifiable checkpoint"
         );
     }
 
     #[test]
     fn accept_verified_signature() {
-        let accepted = accept_checkpoint_signature(
+        let outcome = accept_checkpoint_signature(
             WILLOW_CHECKPOINT,
             WILLOW_ORIGIN,
             Some(WILLOW_KEY_B64),
@@ -2257,6 +2968,6 @@ mod tests {
             "test-log",
             "src-1",
         );
-        assert!(accepted, "a valid signature must be accepted");
+        assert!(outcome.accepted, "a valid signature must be accepted");
     }
 }

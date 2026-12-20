@@ -4,7 +4,7 @@ use crate::ct::normalize::{normalize_log_origin, normalize_operator, normalize_u
 use futures::future::join_all;
 use reqwest::Client;
 use serde::Deserialize;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::time::Duration;
 use thiserror::Error;
 use tracing::{debug, info, warn};
@@ -46,6 +46,8 @@ struct Operator {
 #[derive(Debug, Deserialize)]
 #[allow(dead_code)]
 struct RawCtLog {
+    /// Absent on `pending` and `test` entries.
+    #[serde(default)]
     description: String,
     url: String,
     #[serde(default)]
@@ -75,6 +77,8 @@ struct RawCtLog {
 #[derive(Debug, Deserialize)]
 #[allow(dead_code)]
 struct RawTiledLog {
+    /// Absent on `pending` and `test` entries.
+    #[serde(default)]
     description: String,
     monitoring_url: String,
     submission_url: String,
@@ -140,7 +144,15 @@ pub enum LogType {
 pub struct CtLog {
     pub description: String,
     pub url: String,
+    /// Canonical operator key: lowercased, punctuation collapsed. Groups a
+    /// log with its operator's other logs for rate limiting, and is the same
+    /// string `ct_log.operator_rate_limits` is keyed by. Not a display name —
+    /// "Let's Encrypt" canonicalises to "lets encrypt".
     pub operator: String,
+    /// The operator's name as the catalog spells it. Empty for a locally
+    /// configured log that declares none, in which case callers fall back to
+    /// `operator`.
+    pub operator_display: String,
     pub log_type: LogType,
     /// Explicit checkpoint origin override (see `StaticCtLog::log_origin`).
     pub log_origin: Option<String>,
@@ -175,6 +187,16 @@ impl CtLog {
         }
     }
 
+    /// The operator's name as a person would write it, falling back to the
+    /// canonical key when the source carries no display name.
+    pub fn operator_name(&self) -> &str {
+        if self.operator_display.is_empty() {
+            &self.operator
+        } else {
+            &self.operator_display
+        }
+    }
+
     pub fn normalized_url(&self) -> String {
         let url = self.url.trim_end_matches('/');
         if url.starts_with("https://") || url.starts_with("http://") {
@@ -191,6 +213,7 @@ impl From<CustomCtLog> for CtLog {
             description: custom.name,
             url: custom.url,
             operator: "Custom".to_string(),
+            operator_display: String::new(),
             log_type: LogType::Rfc6962,
             log_origin: None,
             log_id: custom.expected_log_id,
@@ -215,6 +238,7 @@ impl From<StaticCtLog> for CtLog {
             operator: static_log
                 .operator
                 .unwrap_or_else(|| UNATTRIBUTED_STATIC_OPERATOR.to_string()),
+            operator_display: String::new(),
             log_type: LogType::StaticCt,
             log_origin: static_log.log_origin,
             log_id: static_log.expected_log_id,
@@ -236,13 +260,13 @@ impl From<StaticCtLog> for CtLog {
 /// sit in their own. An override that declares its own `operator` keeps it,
 /// and one that replaces nothing keeps the generic name.
 pub fn inherit_operators(discovered: &[CtLog], overrides: &mut [CtLog]) {
-    let by_id: HashMap<&str, &str> = discovered
+    let by_id: HashMap<&str, (&str, &str)> = discovered
         .iter()
         .filter_map(|l| {
             l.log_id
                 .as_deref()
                 .filter(|id| !id.is_empty())
-                .map(|id| (id, l.operator.as_str()))
+                .map(|id| (id, (l.operator.as_str(), l.operator_display.as_str())))
         })
         .collect();
 
@@ -250,11 +274,12 @@ pub fn inherit_operators(discovered: &[CtLog], overrides: &mut [CtLog]) {
         if override_log.operator != UNATTRIBUTED_STATIC_OPERATOR {
             continue;
         }
-        if let Some(operator) = override_log
+        if let Some((operator, display)) = override_log
             .log_id
             .as_deref()
             .and_then(|id| by_id.get(id))
         {
+            override_log.operator_display = (*display).to_string();
             override_log.operator = (*operator).to_string();
         }
     }
@@ -338,6 +363,7 @@ fn make_test_log(description: &str, url: &str, state: Option<LogState>) -> CtLog
         description: description.to_string(),
         url: url.to_string(),
         operator: "TestOp".to_string(),
+        operator_display: String::new(),
         log_type: LogType::Rfc6962,
         log_origin: None,
         log_id: None,
@@ -408,13 +434,16 @@ fn parse_list(bytes: &[u8], source_name: &str) -> Vec<CtLog> {
     for op in response.operators {
         count_unknown_fields(source_name, &op._other);
         let operator = normalize_operator(&op.name);
+        let operator_display = op.name.clone();
         for raw in op.logs {
             count_unknown_fields(source_name, &raw._other);
             count_unknown_state_enum(source_name, raw.state.as_ref());
+            let url = normalize_url(&raw.url);
             out.push(CtLog {
-                description: raw.description,
-                url: normalize_url(&raw.url),
+                description: named(raw.description, &url),
+                url,
                 operator: operator.clone(),
+                operator_display: operator_display.clone(),
                 log_type: LogType::Rfc6962,
                 log_origin: None,
                 log_id: raw.log_id,
@@ -430,10 +459,12 @@ fn parse_list(bytes: &[u8], source_name: &str) -> Vec<CtLog> {
         for raw in op.tiled_logs {
             count_unknown_fields(source_name, &raw._other);
             count_unknown_state_enum(source_name, raw.state.as_ref());
+            let url = normalize_url(&raw.monitoring_url);
             out.push(CtLog {
-                description: raw.description,
-                url: normalize_url(&raw.monitoring_url),
+                description: named(raw.description, &url),
+                url,
                 operator: operator.clone(),
+                operator_display: operator_display.clone(),
                 log_type: LogType::StaticCt,
                 log_origin: Some(normalize_log_origin(&raw.submission_url)),
                 log_id: raw.log_id,
@@ -448,6 +479,16 @@ fn parse_list(bytes: &[u8], source_name: &str) -> Vec<CtLog> {
         }
     }
     out
+}
+
+/// A log without a description is named by its URL, so a watcher, a metric
+/// label or a log line never carries an empty name.
+fn named(description: String, url: &str) -> String {
+    if description.is_empty() {
+        url.to_string()
+    } else {
+        description
+    }
 }
 
 /// Count each unknown top-level key once, with the raw name in a WARN log (the
@@ -480,6 +521,52 @@ fn count_unknown_state_enum(source_name: &str, state: Option<&LogState>) {
     }
 }
 
+/// Catalog logs the operator asked not to monitor: every log of an operator,
+/// or single logs by URL. Logs configured by hand are never excluded.
+#[derive(Debug, Default, Clone)]
+pub struct LogExclusions {
+    operators: HashSet<String>,
+    urls: HashSet<String>,
+}
+
+impl LogExclusions {
+    pub fn new(operators: &[String], urls: &[String]) -> Self {
+        Self {
+            operators: operators.iter().map(|o| normalize_operator(o)).collect(),
+            urls: urls.iter().map(|u| normalize_url(u)).collect(),
+        }
+    }
+
+    fn excludes(&self, log: &CtLog) -> bool {
+        self.operators.contains(&log.operator) || self.urls.contains(&log.normalized_url())
+    }
+
+    /// Entries that match none of `logs`. A typo in an exclusion otherwise
+    /// excludes nothing and says nothing.
+    fn unmatched(&self, logs: &[&CtLog]) -> Vec<String> {
+        let operators: HashSet<&str> = logs.iter().map(|l| l.operator.as_str()).collect();
+        let urls: HashSet<String> = logs.iter().map(|l| l.normalized_url()).collect();
+        let mut out: Vec<String> = self
+            .operators
+            .iter()
+            .filter(|o| !operators.contains(o.as_str()))
+            .cloned()
+            .chain(self.urls.iter().filter(|u| !urls.contains(*u)).cloned())
+            .collect();
+        out.sort();
+        out
+    }
+}
+
+/// What discovery resolved: the logs to run watchers for, and the catalog logs
+/// that did not answer the availability probe. The second set is kept apart
+/// rather than discarded, so a refresh can tell a log that is slow or
+/// throttling from one the catalog dropped.
+pub struct DiscoveredLogs {
+    pub reachable: Vec<CtLog>,
+    pub unreachable: Vec<CtLog>,
+}
+
 /// Discover CT logs from the signed catalog registry and append the operator's
 /// `custom_logs`. Each catalog is fetched and signature-verified; only entries
 /// whose source resolves to runtime-authoritative drive auto-spawn.
@@ -496,7 +583,8 @@ pub async fn fetch_log_list(
     custom_logs: Vec<CustomCtLog>,
     request_timeout: Duration,
     user_agent: &str,
-) -> Result<Vec<CtLog>, LogListError> {
+    exclusions: &LogExclusions,
+) -> Result<DiscoveredLogs, LogListError> {
     // Apple has no detached signature, so it is fetched through a dedicated
     // client that pins the issuer-CA SPKI on top of WebPKI validation. If that
     // client cannot be built, Apple is skipped this cycle rather than fetched
@@ -571,12 +659,22 @@ pub async fn fetch_log_list(
         return Err(LogListError::NoLogs);
     }
 
-    // Spawn candidates: runtime-authoritative and currently usable.
+    let unmatched = exclusions.unmatched(&merged.values().map(|(log, _)| log).collect::<Vec<_>>());
+    if !unmatched.is_empty() {
+        warn!(
+            unmatched = ?unmatched,
+            "excluded_operators / excluded_logs entries match no catalog log and have no effect"
+        );
+    }
+
+    // Spawn candidates: runtime-authoritative, currently usable, and not
+    // excluded. Excluded logs are dropped before the availability probe so
+    // they are never contacted.
     let candidate_logs: Vec<CtLog> = merged
         .into_values()
         .filter(|(_, authoritative)| *authoritative)
         .map(|(log, _)| log)
-        .filter(|l| l.is_usable())
+        .filter(|l| l.is_usable() && !exclusions.excludes(l))
         .collect();
     info!(
         count = candidate_logs.len(),
@@ -588,21 +686,22 @@ pub async fn fetch_log_list(
         .map(|log| {
             let client = client.clone();
             async move {
-                if probe_log(&client, &log).await {
-                    Some(log)
-                } else {
-                    None
-                }
+                let reachable = probe_log(&client, &log).await;
+                (log, reachable)
             }
         })
         .collect();
 
-    let results = join_all(health_checks).await;
-    let mut logs: Vec<CtLog> = results.into_iter().flatten().collect();
+    let (reachable, unreachable): (Vec<_>, Vec<_>) = join_all(health_checks)
+        .await
+        .into_iter()
+        .partition(|(_, reachable)| *reachable);
+    let mut logs: Vec<CtLog> = reachable.into_iter().map(|(log, _)| log).collect();
+    let unreachable: Vec<CtLog> = unreachable.into_iter().map(|(log, _)| log).collect();
 
-    let filtered_count = logs.len();
     info!(
-        reachable = filtered_count,
+        reachable = logs.len(),
+        unreachable = unreachable.len(),
         "CT log availability check complete"
     );
 
@@ -614,12 +713,50 @@ pub async fn fetch_log_list(
         return Err(LogListError::NoLogs);
     }
 
-    Ok(logs)
+    Ok(DiscoveredLogs {
+        reachable: logs,
+        unreachable,
+    })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn log_of(operator: &str, url: &str) -> CtLog {
+        let mut log = make_test_log("test", url, None);
+        log.operator = normalize_operator(operator);
+        log
+    }
+
+    #[test]
+    fn exclusions_match_an_operator_or_a_url_and_nothing_else() {
+        let exclusions = LogExclusions::new(
+            &["Geomys".to_string(), "DigiCert, Inc.".to_string()],
+            &["ct.example.org/log2026/".to_string()],
+        );
+
+        assert!(exclusions.excludes(&log_of("geomys", "https://a.example/x")));
+        assert!(exclusions.excludes(&log_of("DigiCert Inc", "https://b.example/y")));
+        assert!(exclusions.excludes(&log_of("Other", "https://ct.example.org/log2026")));
+        assert!(!exclusions.excludes(&log_of("Other", "https://ct.example.org/log2027")));
+        assert!(!LogExclusions::default().excludes(&log_of("Geomys", "https://a.example/x")));
+    }
+
+    #[test]
+    fn a_typo_in_an_exclusion_is_reported() {
+        let exclusions = LogExclusions::new(
+            &["Geomys".to_string(), "Geomis".to_string()],
+            &["https://nowhere.example/log".to_string()],
+        );
+        let known = [log_of("Geomys", "https://a.example/x")];
+        let refs: Vec<&CtLog> = known.iter().collect();
+
+        assert_eq!(
+            exclusions.unmatched(&refs),
+            vec!["geomis".to_string(), "https://nowhere.example/log".to_string()]
+        );
+    }
 
     #[test]
     fn test_is_usable_no_state() {
@@ -834,6 +971,20 @@ mod tests {
     }
 
     #[test]
+    fn an_operator_name_falls_back_to_the_canonical_key() {
+        let mut log = make_test_log("d", "https://ct.example.com/log", None);
+        assert_eq!(
+            log.operator_name(),
+            "TestOp",
+            "a source with no display name falls back to the key"
+        );
+
+        log.operator = "lets encrypt".to_string();
+        log.operator_display = "Let's Encrypt".to_string();
+        assert_eq!(log.operator_name(), "Let's Encrypt");
+    }
+
+    #[test]
     fn inherit_operators_takes_the_replaced_logs_operator() {
         let mut discovered = make_test_log("disc", "https://ct.example.com/log", None);
         discovered.log_id = Some("logid-x".to_string());
@@ -947,6 +1098,54 @@ mod tests {
             local_override_conflicts(std::slice::from_ref(&discovered), &[derived]).is_empty(),
             "an override without a declared origin must not conflict"
         );
+    }
+
+    /// Google's `all_logs_list.json` includes `log_type: "test"` logs that have
+    /// no `description`. One such entry used to fail the whole list.
+    #[test]
+    fn test_parse_list_keeps_logs_without_a_description() {
+        let json = br#"{
+            "operators": [{
+                "name": "Sectigo",
+                "logs": [
+                    {
+                        "description": "Sectigo 'Elephant2026h2'",
+                        "url": "https://elephant2026h2.ct.sectigo.com/",
+                        "log_id": "aaa=",
+                        "state": {"usable": {"timestamp": "2026-01-01T00:00:00Z"}}
+                    },
+                    {
+                        "url": "https://dumbo.ctlabs.sectigo.com/",
+                        "log_id": "bbb=",
+                        "mmd": 86400,
+                        "log_type": "test"
+                    }
+                ]
+            }]
+        }"#;
+        let logs = parse_list(json, "google_v3_all");
+        assert_eq!(logs.len(), 2);
+        assert_eq!(logs[1].url, "https://dumbo.ctlabs.sectigo.com");
+        assert_eq!(logs[1].description, "https://dumbo.ctlabs.sectigo.com");
+    }
+
+    #[test]
+    fn test_parse_list_keeps_pending_tiled_logs_without_a_description() {
+        let json = br#"{
+            "operators": [{
+                "name": "HARICA",
+                "logs": [],
+                "tiled_logs": [{
+                    "log_id": "ccc=",
+                    "monitoring_url": "https://selene.mon.ct.harica.eu/selene2027h1/",
+                    "submission_url": "https://selene.ct.harica.eu/selene2027h1/",
+                    "state": {"pending": {"timestamp": "2026-09-01T00:00:00Z"}}
+                }]
+            }]
+        }"#;
+        let logs = parse_list(json, "google_v3_all");
+        assert_eq!(logs.len(), 1);
+        assert_eq!(logs[0].description, logs[0].url);
     }
 
     /// Apple's log list adds `assetVersionV2` and `tiled_logs` and may include

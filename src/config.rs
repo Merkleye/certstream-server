@@ -159,6 +159,15 @@ pub struct CtLogConfig {
     pub health_check_interval_secs: u64,
     #[serde(default = "default_state_file")]
     pub state_file: Option<String>,
+    /// What to do when `state_file` exists but cannot be read or parsed.
+    /// `fresh` (default) warns and restarts every watcher from the log head;
+    /// `fail` refuses to start, so an operator who cares about continuity is
+    /// told the saved position is gone instead of silently re-reading from
+    /// the head. A missing state file is a first run, not a corrupt one, and
+    /// starts fresh under both settings.
+    /// Override with `CERTSTREAM_CT_LOG_STATE_RECOVERY`.
+    #[serde(default)]
+    pub state_recovery: StateRecovery,
     #[serde(default = "default_batch_size")]
     pub batch_size: u64,
     #[serde(default = "default_poll_interval_ms")]
@@ -166,14 +175,61 @@ pub struct CtLogConfig {
     /// Number of get-entries windows / tiles fetched concurrently per watcher
     /// during catch-up. The per-operator token bucket allows a burst of this
     /// size, so the long-run request rate still honours the operator rate
-    /// limit — concurrency only pipelines the latency. 1 = sequential
-    /// (pre-1.5.3 behaviour).
+    /// limit — concurrency only pipelines the latency. 1 = sequential.
     #[serde(default = "default_fetch_concurrency")]
     pub fetch_concurrency: u32,
+    /// Seconds a caught-up static-CT watcher waits before fetching the newest
+    /// partial tile, hoping it fills first: a full tile is fetched once and
+    /// cacheable, while each width of a partial tile is a new uncached URL. The
+    /// last 0-255 entries are delivered up to this long (plus one idle poll)
+    /// later. `0` fetches partial tiles at once.
+    /// Override with `CERTSTREAM_CT_LOG_PARTIAL_TILE_WAIT_SECS`.
+    #[serde(default = "default_partial_tile_wait_secs")]
+    pub partial_tile_wait_secs: u64,
+    /// Bound on how far a watcher may stay behind its log's head, in entries.
+    /// A watcher further behind at a head refresh skips ahead to near the head
+    /// instead of reading the gap, and the skipped entries are counted in
+    /// `certstream_ct_log_skipped_entries_total`. `0` never skips; otherwise at
+    /// least 10,000.
+    /// Override with `CERTSTREAM_CT_LOG_MAX_CATCHUP_LAG_ENTRIES`.
+    #[serde(default)]
+    pub max_catchup_lag_entries: u64,
+    /// The same bound in seconds: the age of the newest entry the watcher has
+    /// read. It includes the age of the log's tree head (a minute or two for
+    /// most RFC 6962 logs), so the minimum is 300. `0` never skips.
+    /// Override with `CERTSTREAM_CT_LOG_MAX_CATCHUP_LAG_SECS`.
+    #[serde(default)]
+    pub max_catchup_lag_secs: u64,
     /// Number of leaves a fresh static-CT watcher starts behind the current checkpoint head.
     /// The default preserves the existing head-256 behavior while making the overlap tunable.
     #[serde(default = "default_start_overlap_leaves")]
     pub start_overlap_leaves: u64,
+    /// How often the CT log list is re-fetched while the server runs, so a
+    /// log added to the catalog is picked up without a restart. `0` disables
+    /// refresh entirely, leaving discovery to happen once at boot.
+    /// Override with `CERTSTREAM_CT_LOG_REFRESH_INTERVAL_SECS`.
+    #[serde(default = "default_log_refresh_interval_secs")]
+    pub log_refresh_interval_secs: u64,
+    /// What a refresh does with a running watcher whose log the catalog no
+    /// longer lists. Never applies to logs from `custom_logs` / `static_logs`:
+    /// those come from this server's own config, so a catalog that stops
+    /// listing them says nothing about them.
+    /// Override with `CERTSTREAM_CT_LOG_REMOVED_POLICY`.
+    #[serde(default)]
+    pub removed_log_policy: RemovedLogPolicy,
+    /// Merkle verification against a static-CT log's own hash tiles. The
+    /// checkpoint signature says the log signed *some* tree; these say
+    /// whether that tree contains what was just read, and whether it extends
+    /// the tree seen a moment ago. Extra fetches and CPU, so opt-in.
+    /// Override with `CERTSTREAM_STATIC_CT_MERKLE_VERIFICATION`.
+    #[serde(default)]
+    pub merkle_verification: MerkleVerification,
+    /// Read names from a static-CT log's optional names-tiles extension
+    /// instead of parsing its data tiles. Far cheaper for a
+    /// domains-only deployment, and unauthenticated — see [`NamesTiles`].
+    /// Override with `CERTSTREAM_STATIC_CT_NAMES_TILES`.
+    #[serde(default)]
+    pub names_tiles: NamesTiles,
     /// Master switch for the legacy RFC 6962 watcher pool. When `false`, the
     /// Google v3 log list (and any `custom_logs`) are skipped at startup.
     /// Override with `CERTSTREAM_RFC6962_ENABLED`.
@@ -192,30 +248,162 @@ pub struct CtLogConfig {
     /// Per-operator overrides. Keys are canonicalized at use, so a YAML key like
     /// "digicert" matches the catalog-emitted operator regardless of case,
     /// whitespace, or punctuation. Empty map means every operator uses the default.
-    #[serde(default)]
+    /// The default holds Cloudflare to 125 ms: it blocks an IP for a minute
+    /// after 100 requests in 10 seconds.
+    #[serde(default = "default_operator_rate_limits")]
     pub operator_rate_limits: std::collections::HashMap<String, u64>,
     /// HTTP User-Agent for outbound requests. Some CT log operators (e.g.
     /// Geomys) apply a more generous rate limit tier to clients that include
     /// a contact email. Unset or blank falls back to the compiled-in
-    /// `certstream-server-rust/{VERSION}`; read this through
+    /// `certstream-server-rust/{VERSION} (+https://github.com/reloading01/certstream-server-rust)`; read this through
     /// [`CtLogConfig::user_agent_override`] rather than directly.
     #[serde(default)]
     pub user_agent: Option<String>,
     /// Operators whose watchers fetch over a dedicated HTTP/1.1-only client.
     /// DigiCert throttles per TCP connection rather than per IP; under HTTP/2
     /// reqwest multiplexes every request for a host onto one connection, so
-    /// that per-connection quota becomes a whole-process quota. HTTP/1.1
-    /// spreads the same request rate — still capped by the per-operator
-    /// limiter — over one connection per in-flight fetch. Names are
-    /// canonicalized with the same rules as `operator_rate_limits`.
-    #[serde(default)]
+    /// that per-connection quota becomes a whole-process quota. Microsec resets
+    /// HTTP/2 streams under concurrent tile fetches. HTTP/1.1 spreads the same
+    /// request rate — still capped by the per-operator limiter — over one
+    /// connection per in-flight fetch. Names are canonicalized with the same
+    /// rules as `operator_rate_limits`.
+    #[serde(default = "default_force_http1_operators")]
     pub force_http1_operators: Vec<String>,
+    /// Operators whose catalog logs are never monitored. Names are
+    /// canonicalized like `operator_rate_limits` keys. Logs configured by hand
+    /// in `static_logs` or `custom_logs` are not affected.
+    #[serde(default)]
+    pub excluded_operators: Vec<String>,
+    /// Individual catalog logs that are never monitored, by monitoring URL as
+    /// `/api/logs` shows it. Excluded logs are not contacted at all.
+    #[serde(default)]
+    pub excluded_logs: Vec<String>,
     /// Per-catalog-source runtime-authority overrides. Keys are the catalog
     /// registry source names (`google_v3_usable`, `google_v3_all`, `apple`).
     /// An override can only grant authority to a source that currently verifies;
     /// it cannot promote an unverified source. Unknown keys are ignored.
     #[serde(default)]
     pub catalog_authority_overrides: std::collections::HashMap<String, bool>,
+}
+
+/// Whether to collect names from a log's names-tiles extension.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum NamesTiles {
+    /// Always read data tiles. Default.
+    #[default]
+    Off,
+    /// Read names tiles from logs that serve them, and data tiles from logs
+    /// that do not.
+    ///
+    /// Names tiles are unauthenticated: the extension states they cannot be
+    /// checked for inclusion in a signed tree head. Entries read this way are
+    /// published as `dns_entries_unauthenticated` so a consumer can tell them
+    /// apart, and this mode is only valid when `domains_only` is the sole
+    /// enabled stream — there is no certificate to build the others from.
+    Prefer,
+}
+
+impl std::str::FromStr for NamesTiles {
+    type Err = ();
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "off" | "none" => Ok(Self::Off),
+            "prefer" => Ok(Self::Prefer),
+            _ => Err(()),
+        }
+    }
+}
+
+/// How much of a static-CT log's tree to verify while reading it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum MerkleVerification {
+    /// Trust the checkpoint signature and read. Default, and what every
+    /// release before 1.6 did.
+    #[default]
+    Off,
+    /// Prove each new checkpoint extends the previous one. A handful of extra
+    /// hash-tile fetches per checkpoint; catches a log that rewrites history.
+    Consistency,
+    /// Consistency, plus proof that every ingested entry is in the signed
+    /// tree. Costs hash-tile fetches and hashing proportional to ingest.
+    Full,
+}
+
+impl MerkleVerification {
+    pub fn checks_consistency(self) -> bool {
+        matches!(self, Self::Consistency | Self::Full)
+    }
+
+    pub fn checks_inclusion(self) -> bool {
+        matches!(self, Self::Full)
+    }
+}
+
+impl std::str::FromStr for MerkleVerification {
+    type Err = ();
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "off" | "none" => Ok(Self::Off),
+            "consistency" => Ok(Self::Consistency),
+            "full" => Ok(Self::Full),
+            _ => Err(()),
+        }
+    }
+}
+
+/// What a log-list refresh does with a watcher whose log was delisted.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum RemovedLogPolicy {
+    /// Stop the watcher. Default: a delisted log is retired or rejected, and
+    /// polling it spends operator request budget on a tree that no longer
+    /// grows. The saved position is kept, so a log that reappears resumes
+    /// where it stopped rather than replaying.
+    #[default]
+    Stop,
+    /// Leave it running. For deployments that would rather keep reading a
+    /// delisted log than trust the catalog's removal.
+    Keep,
+}
+
+impl std::str::FromStr for RemovedLogPolicy {
+    type Err = ();
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "stop" => Ok(Self::Stop),
+            "keep" => Ok(Self::Keep),
+            _ => Err(()),
+        }
+    }
+}
+
+/// What to do with a state file that exists but cannot be loaded.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum StateRecovery {
+    /// Warn and start from the log head. Default.
+    #[default]
+    Fresh,
+    /// Refuse to start. For deployments where re-reading from the head is
+    /// worse than not running.
+    Fail,
+}
+
+impl std::str::FromStr for StateRecovery {
+    type Err = ();
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "fresh" => Ok(Self::Fresh),
+            "fail" => Ok(Self::Fail),
+            _ => Err(()),
+        }
+    }
 }
 
 /// Verification policy for static-CT checkpoint signatures.
@@ -270,22 +458,35 @@ impl Default for CtLogConfig {
             unhealthy_threshold: default_unhealthy_threshold(),
             health_check_interval_secs: default_health_check_interval_secs(),
             state_file: default_state_file(),
+            state_recovery: StateRecovery::default(),
+            merkle_verification: MerkleVerification::default(),
+            names_tiles: NamesTiles::default(),
+            log_refresh_interval_secs: default_log_refresh_interval_secs(),
+            removed_log_policy: RemovedLogPolicy::default(),
             batch_size: default_batch_size(),
             poll_interval_ms: default_poll_interval_ms(),
             fetch_concurrency: default_fetch_concurrency(),
+            partial_tile_wait_secs: default_partial_tile_wait_secs(),
+            max_catchup_lag_entries: 0,
+            max_catchup_lag_secs: 0,
             start_overlap_leaves: default_start_overlap_leaves(),
             rfc6962_enabled: true,
             static_ct_enabled: true,
             default_operator_rate_limit_ms: default_operator_rate_limit_ms(),
-            operator_rate_limits: std::collections::HashMap::new(),
+            operator_rate_limits: default_operator_rate_limits(),
             user_agent: None,
-            force_http1_operators: Vec::new(),
+            force_http1_operators: default_force_http1_operators(),
+            excluded_operators: Vec::new(),
+            excluded_logs: Vec::new(),
             catalog_authority_overrides: std::collections::HashMap::new(),
         }
     }
 }
 
 pub const MAX_START_OVERLAP_LEAVES: u64 = 100_000;
+pub const MAX_PARTIAL_TILE_WAIT_SECS: u64 = 600;
+pub const MIN_CATCHUP_LAG_ENTRIES: u64 = 10_000;
+pub const MIN_CATCHUP_LAG_SECS: u64 = 300;
 
 /// Split a comma-separated env value into operator names, dropping blanks so
 /// `"digicert,"` and `"digicert, ,geomys"` behave like the obvious YAML list.
@@ -297,8 +498,24 @@ fn parse_operator_list(raw: &str) -> Vec<String> {
         .collect()
 }
 
+/// Parse `"trustasia=10,digicert=40"` into operator floors in milliseconds.
+/// An entry without a positive number is dropped.
+fn parse_operator_rate_limits(raw: &str) -> std::collections::HashMap<String, u64> {
+    parse_operator_list(raw)
+        .iter()
+        .filter_map(|pair| {
+            let (name, ms) = pair.split_once('=')?;
+            let ms: u64 = ms.trim().parse().ok().filter(|ms| *ms > 0)?;
+            Some((name.trim().to_string(), ms))
+        })
+        .collect()
+}
+
 fn default_operator_rate_limit_ms() -> u64 {
-    500
+    25
+}
+pub fn default_operator_rate_limits() -> std::collections::HashMap<String, u64> {
+    std::collections::HashMap::from([("cloudflare".to_string(), 125)])
 }
 
 fn default_retry_max_attempts() -> u32 {
@@ -336,8 +553,20 @@ fn default_poll_interval_ms() -> u64 {
 fn default_fetch_concurrency() -> u32 {
     4
 }
+pub fn default_force_http1_operators() -> Vec<String> {
+    vec!["digicert".to_string(), "microsec".to_string()]
+}
+fn default_partial_tile_wait_secs() -> u64 {
+    60
+}
 fn default_start_overlap_leaves() -> u64 {
     256
+}
+fn default_log_refresh_interval_secs() -> u64 {
+    // Log lists change on the scale of weeks. Hourly is frequent enough that
+    // a new log is picked up the same day and rare enough that the catalog
+    // fetch is nothing next to the ingest traffic.
+    3600
 }
 fn default_state_file() -> Option<String> {
     Some("certstream_state.json".to_string())
@@ -507,6 +736,13 @@ pub struct StreamConfig {
     pub lite: bool,
     #[serde(default = "default_true")]
     pub domains_only: bool,
+    /// Version 2 of the wire format: the same certificate with an explicit
+    /// source address (`log_id` + entry index), entry type, observation time,
+    /// and what was actually verified. Off by default — it is a fourth
+    /// serialization of every certificate, and a deployment that nobody
+    /// consumes it from should not pay for it.
+    #[serde(default)]
+    pub v2: bool,
 }
 
 impl Default for StreamConfig {
@@ -515,8 +751,113 @@ impl Default for StreamConfig {
             full: true,
             lite: true,
             domains_only: true,
+            v2: false,
         }
     }
+}
+
+/// What to do when JetStream will not take a record — a full stream under
+/// `discard: new`, a broker that is down, or an acknowledgement that never
+/// arrives.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum NatsOnFull {
+    /// Wait for room. The saved position stays behind the unstored record, so
+    /// a restart re-reads it. Slows ingest rather than losing data. Default,
+    /// because a durable output that quietly drops is not a durable output.
+    #[default]
+    Block,
+    /// Give up on the record and keep reading. For a deployment that would
+    /// rather have a live stream with holes than a stalled one.
+    Drop,
+}
+
+impl std::str::FromStr for NatsOnFull {
+    type Err = ();
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "block" => Ok(Self::Block),
+            "drop" => Ok(Self::Drop),
+            _ => Err(()),
+        }
+    }
+}
+
+/// Optional durable output to NATS JetStream.
+#[derive(Debug, Clone, Deserialize)]
+pub struct NatsConfig {
+    #[serde(default)]
+    pub enabled: bool,
+    #[serde(default = "default_nats_url")]
+    pub url: String,
+    #[serde(default = "default_nats_stream")]
+    pub stream: String,
+    /// Records are published to `<prefix>.<operator>.<log>`, so a consumer can
+    /// subscribe to one operator or one log instead of the whole feed.
+    #[serde(default = "default_nats_subject_prefix")]
+    pub subject_prefix: String,
+    /// Stream size cap. Reaching it rejects publishes rather than deleting the
+    /// oldest records — see [`NatsOnFull`].
+    #[serde(default = "default_nats_max_bytes")]
+    pub max_bytes: i64,
+    /// How long the server remembers a `Nats-Msg-Id`. A restart that re-reads
+    /// entries republishes them with the same id; inside this window the
+    /// server recognises them and stores one copy. Set it wider than the
+    /// longest restart you expect to survive without duplicates.
+    #[serde(default = "default_nats_duplicate_window_secs")]
+    pub duplicate_window_secs: u64,
+    #[serde(default = "default_nats_publish_timeout_secs")]
+    pub publish_timeout_secs: u64,
+    /// Records queued between the watchers and the publisher. Deep enough to
+    /// absorb a slow ack, shallow enough that back-pressure reaches ingest
+    /// before memory does.
+    #[serde(default = "default_nats_queue_depth")]
+    pub queue_depth: usize,
+    #[serde(default)]
+    pub on_full: NatsOnFull,
+}
+
+impl Default for NatsConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            url: default_nats_url(),
+            stream: default_nats_stream(),
+            subject_prefix: default_nats_subject_prefix(),
+            max_bytes: default_nats_max_bytes(),
+            duplicate_window_secs: default_nats_duplicate_window_secs(),
+            publish_timeout_secs: default_nats_publish_timeout_secs(),
+            queue_depth: default_nats_queue_depth(),
+            on_full: NatsOnFull::default(),
+        }
+    }
+}
+
+fn default_nats_url() -> String {
+    "nats://127.0.0.1:4222".to_string()
+}
+fn default_nats_stream() -> String {
+    "CERTSTREAM".to_string()
+}
+fn default_nats_subject_prefix() -> String {
+    "certstream".to_string()
+}
+fn default_nats_max_bytes() -> i64 {
+    // 8 GiB. Explicit rather than unlimited: "unlimited" means the disk
+    // decides what happens when the stream fills, and it decides badly.
+    8 * 1024 * 1024 * 1024
+}
+fn default_nats_duplicate_window_secs() -> u64 {
+    // Wider than JetStream's 2-minute default: a restart that re-reads a
+    // batch should still be deduplicated after a slow redeploy.
+    900
+}
+fn default_nats_publish_timeout_secs() -> u64 {
+    30
+}
+fn default_nats_queue_depth() -> usize {
+    10_000
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -544,10 +885,15 @@ pub struct Config {
     pub protocols: ProtocolConfig,
     pub ct_log: CtLogConfig,
     pub connection_limit: ConnectionLimitConfig,
+    /// Proxies, as IP addresses or CIDR ranges, whose `X-Forwarded-For` and
+    /// `X-Real-IP` headers are believed when working out a client's address.
+    /// Empty means the TCP peer is always the client.
+    pub trusted_proxies: Vec<String>,
     pub rate_limit: RateLimitConfig,
     pub api: ApiConfig,
     pub auth: AuthConfig,
     pub hot_reload: HotReloadConfig,
+    pub nats: NatsConfig,
     pub streams: StreamConfig,
     pub dedup: DedupConfig,
     pub config_path: Option<String>,
@@ -572,6 +918,8 @@ struct YamlConfig {
     #[serde(default)]
     connection_limit: Option<ConnectionLimitConfig>,
     #[serde(default)]
+    trusted_proxies: Vec<String>,
+    #[serde(default)]
     rate_limit: Option<RateLimitConfig>,
     #[serde(default)]
     api: Option<ApiConfig>,
@@ -579,6 +927,7 @@ struct YamlConfig {
     auth: Option<AuthConfig>,
     #[serde(default)]
     hot_reload: Option<HotReloadConfig>,
+    nats: Option<NatsConfig>,
     #[serde(default)]
     streams: Option<StreamConfig>,
     #[serde(default)]
@@ -647,9 +996,32 @@ impl Config {
         env_override!(ct_log.healthy_threshold, "CERTSTREAM_CT_LOG_HEALTHY_THRESHOLD");
         env_override!(ct_log.health_check_interval_secs, "CERTSTREAM_CT_LOG_HEALTH_CHECK_INTERVAL_SECS");
         env_override!(ct_log.state_file, "CERTSTREAM_CT_LOG_STATE_FILE", some_str);
+        env_override!(ct_log.state_recovery, "CERTSTREAM_CT_LOG_STATE_RECOVERY");
+        env_override!(
+            ct_log.log_refresh_interval_secs,
+            "CERTSTREAM_CT_LOG_REFRESH_INTERVAL_SECS"
+        );
+        env_override!(ct_log.removed_log_policy, "CERTSTREAM_CT_LOG_REMOVED_POLICY");
+        env_override!(
+            ct_log.merkle_verification,
+            "CERTSTREAM_STATIC_CT_MERKLE_VERIFICATION"
+        );
+        env_override!(ct_log.names_tiles, "CERTSTREAM_STATIC_CT_NAMES_TILES");
         env_override!(ct_log.batch_size, "CERTSTREAM_CT_LOG_BATCH_SIZE");
         env_override!(ct_log.poll_interval_ms, "CERTSTREAM_CT_LOG_POLL_INTERVAL_MS");
         env_override!(ct_log.fetch_concurrency, "CERTSTREAM_CT_LOG_FETCH_CONCURRENCY");
+        env_override!(
+            ct_log.partial_tile_wait_secs,
+            "CERTSTREAM_CT_LOG_PARTIAL_TILE_WAIT_SECS"
+        );
+        env_override!(
+            ct_log.max_catchup_lag_entries,
+            "CERTSTREAM_CT_LOG_MAX_CATCHUP_LAG_ENTRIES"
+        );
+        env_override!(
+            ct_log.max_catchup_lag_secs,
+            "CERTSTREAM_CT_LOG_MAX_CATCHUP_LAG_SECS"
+        );
         env_override!(ct_log.start_overlap_leaves, "CERTSTREAM_CT_LOG_START_OVERLAP_LEAVES");
         env_override!(ct_log.rfc6962_enabled, "CERTSTREAM_RFC6962_ENABLED");
         env_override!(ct_log.static_ct_enabled, "CERTSTREAM_STATIC_CT_ENABLED");
@@ -661,11 +1033,25 @@ impl Config {
         if let Ok(v) = env::var("CERTSTREAM_CT_LOG_FORCE_HTTP1_OPERATORS") {
             ct_log.force_http1_operators = parse_operator_list(&v);
         }
+        if let Ok(v) = env::var("CERTSTREAM_CT_LOG_OPERATOR_RATE_LIMITS") {
+            ct_log.operator_rate_limits = parse_operator_rate_limits(&v);
+        }
+        if let Ok(v) = env::var("CERTSTREAM_CT_LOG_EXCLUDED_OPERATORS") {
+            ct_log.excluded_operators = parse_operator_list(&v);
+        }
+        if let Ok(v) = env::var("CERTSTREAM_CT_LOG_EXCLUDED_LOGS") {
+            ct_log.excluded_logs = parse_operator_list(&v);
+        }
 
         let mut connection_limit = yaml_config.connection_limit.unwrap_or_default();
         env_override!(connection_limit.enabled, "CERTSTREAM_CONNECTION_LIMIT_ENABLED");
         env_override!(connection_limit.max_connections, "CERTSTREAM_CONNECTION_LIMIT_MAX_CONNECTIONS");
         env_override!(connection_limit.per_ip_limit, "CERTSTREAM_CONNECTION_LIMIT_PER_IP_LIMIT", ok_opt);
+
+        let mut trusted_proxies = yaml_config.trusted_proxies;
+        if let Ok(v) = env::var("CERTSTREAM_TRUSTED_PROXIES") {
+            trusted_proxies = parse_operator_list(&v);
+        }
 
         let mut rate_limit = yaml_config.rate_limit.unwrap_or_default();
         env_override!(rate_limit.enabled, "CERTSTREAM_RATE_LIMIT_ENABLED");
@@ -692,6 +1078,15 @@ impl Config {
         env_override!(streams.full, "CERTSTREAM_STREAM_FULL_ENABLED");
         env_override!(streams.lite, "CERTSTREAM_STREAM_LITE_ENABLED");
         env_override!(streams.domains_only, "CERTSTREAM_STREAM_DOMAINS_ONLY_ENABLED");
+        env_override!(streams.v2, "CERTSTREAM_STREAM_V2_ENABLED");
+
+        let mut nats = yaml_config.nats.unwrap_or_default();
+        env_override!(nats.enabled, "CERTSTREAM_NATS_ENABLED");
+        env_override!(nats.url, "CERTSTREAM_NATS_URL", str);
+        env_override!(nats.stream, "CERTSTREAM_NATS_STREAM", str);
+        env_override!(nats.subject_prefix, "CERTSTREAM_NATS_SUBJECT_PREFIX", str);
+        env_override!(nats.max_bytes, "CERTSTREAM_NATS_MAX_BYTES");
+        env_override!(nats.on_full, "CERTSTREAM_NATS_ON_FULL");
 
         Self {
             host,
@@ -705,10 +1100,12 @@ impl Config {
             protocols,
             ct_log,
             connection_limit,
+            trusted_proxies,
             rate_limit,
             api,
             auth,
             hot_reload,
+            nats,
             streams,
             dedup,
             config_path,
@@ -717,6 +1114,13 @@ impl Config {
 
     pub fn validate(&self) -> Result<(), Vec<ConfigValidationError>> {
         let mut errors = Vec::new();
+
+        if let Err(message) = crate::middleware::TrustedProxies::parse(&self.trusted_proxies) {
+            errors.push(ConfigValidationError {
+                field: "trusted_proxies".to_string(),
+                message,
+            });
+        }
 
         if self.port == 0 {
             errors.push(ConfigValidationError {
@@ -730,6 +1134,34 @@ impl Config {
                 field: "buffer_size".to_string(),
                 message: "Buffer size must be greater than 0".to_string(),
             });
+        }
+
+        // A names tile carries names, not a certificate. There is nothing to
+        // build the full, lite or v2 payloads from, so asking for both is a
+        // configuration that cannot be satisfied rather than one to satisfy
+        // partially.
+        if self.ct_log.names_tiles == NamesTiles::Prefer {
+            if self.streams.full || self.streams.lite || self.streams.v2 {
+                errors.push(ConfigValidationError {
+                    field: "ct_log.names_tiles".to_string(),
+                    message:
+                        "`prefer` needs domains_only to be the only enabled stream; names tiles \
+                         carry no certificate to build the full, lite or v2 payloads from"
+                            .to_string(),
+                });
+            }
+            // The durable output publishes v2 records, which a names entry
+            // cannot produce. Accepting both would run a server that reports
+            // JetStream as enabled while every names-serving log silently
+            // published nothing and never advanced its saved position.
+            if self.nats.enabled {
+                errors.push(ConfigValidationError {
+                    field: "ct_log.names_tiles".to_string(),
+                    message: "`prefer` cannot be combined with nats.enabled; names tiles carry no \
+                              certificate, so there is no durable record to publish"
+                        .to_string(),
+                });
+            }
         }
 
         if self.has_tls() {
@@ -771,6 +1203,37 @@ impl Config {
                 message: format!(
                     "Start overlap must be at most {} leaves",
                     MAX_START_OVERLAP_LEAVES
+                ),
+            });
+        }
+
+        if self.ct_log.partial_tile_wait_secs > MAX_PARTIAL_TILE_WAIT_SECS {
+            errors.push(ConfigValidationError {
+                field: "ct_log.partial_tile_wait_secs".to_string(),
+                message: format!(
+                    "Partial tile wait must be at most {} seconds",
+                    MAX_PARTIAL_TILE_WAIT_SECS
+                ),
+            });
+        }
+
+        let lag_entries = self.ct_log.max_catchup_lag_entries;
+        if lag_entries != 0 && lag_entries < MIN_CATCHUP_LAG_ENTRIES {
+            errors.push(ConfigValidationError {
+                field: "ct_log.max_catchup_lag_entries".to_string(),
+                message: format!(
+                    "Catch-up lag limit must be 0 (off) or at least {} entries",
+                    MIN_CATCHUP_LAG_ENTRIES
+                ),
+            });
+        }
+        let lag_secs = self.ct_log.max_catchup_lag_secs;
+        if lag_secs != 0 && lag_secs < MIN_CATCHUP_LAG_SECS {
+            errors.push(ConfigValidationError {
+                field: "ct_log.max_catchup_lag_secs".to_string(),
+                message: format!(
+                    "Catch-up lag limit must be 0 (off) or at least {} seconds",
+                    MIN_CATCHUP_LAG_SECS
                 ),
             });
         }
@@ -851,10 +1314,12 @@ mod tests {
             protocols: ProtocolConfig::default(),
             ct_log: CtLogConfig::default(),
             connection_limit: ConnectionLimitConfig::default(),
+            trusted_proxies: Vec::new(),
             rate_limit: RateLimitConfig::default(),
             api: ApiConfig::default(),
             auth: AuthConfig::default(),
             hot_reload: HotReloadConfig::default(),
+            nats: NatsConfig::default(),
             streams: StreamConfig::default(),
             dedup: DedupConfig::default(),
             config_path: None,
@@ -881,6 +1346,9 @@ mod tests {
         assert_eq!(config.batch_size, 1024);
         assert_eq!(config.poll_interval_ms, 1000);
         assert_eq!(config.fetch_concurrency, 4);
+        assert_eq!(config.partial_tile_wait_secs, 60);
+        assert_eq!(config.max_catchup_lag_entries, 0);
+        assert_eq!(config.max_catchup_lag_secs, 0);
         assert_eq!(config.start_overlap_leaves, 256);
         assert!(config.rfc6962_enabled);
         assert!(config.static_ct_enabled);
@@ -937,6 +1405,28 @@ user_agent: "certstream-server-rust/1.5.3 (contact@example.com)"
     }
 
     #[test]
+    fn test_parse_operator_rate_limits_keeps_only_positive_numbers() {
+        let parsed = parse_operator_rate_limits("TrustAsia=10, digicert = 40,geomys=0,bad,x=y,");
+        assert_eq!(parsed.len(), 2);
+        assert_eq!(parsed["TrustAsia"], 10);
+        assert_eq!(parsed["digicert"], 40);
+        assert!(parse_operator_rate_limits("").is_empty());
+    }
+
+    #[test]
+    fn test_ct_log_config_deserialize_operator_rate_limits() {
+        let config: CtLogConfig = serde_yaml::from_str("batch_size: 256").unwrap();
+        assert_eq!(config.operator_rate_limits, default_operator_rate_limits());
+        assert_eq!(config.operator_rate_limits["cloudflare"], 125);
+
+        let config: CtLogConfig = serde_yaml::from_str("operator_rate_limits: {}").unwrap();
+        assert!(config.operator_rate_limits.is_empty());
+        let config: CtLogConfig =
+            serde_yaml::from_str("operator_rate_limits:\n  geomys: 1000").unwrap();
+        assert_eq!(config.operator_rate_limits.len(), 1);
+    }
+
+    #[test]
     fn test_parse_operator_list_drops_blanks_and_trims() {
         assert_eq!(
             parse_operator_list("DigiCert, Geomys"),
@@ -959,6 +1449,11 @@ force_http1_operators:
 "#;
         let config: CtLogConfig = serde_yaml::from_str(yaml).unwrap();
         assert_eq!(config.force_http1_operators, vec!["DigiCert", "Geomys"]);
+
+        let config: CtLogConfig = serde_yaml::from_str("force_http1_operators: []").unwrap();
+        assert!(config.force_http1_operators.is_empty());
+        let config: CtLogConfig = serde_yaml::from_str("batch_size: 256").unwrap();
+        assert_eq!(config.force_http1_operators, vec!["digicert", "microsec"]);
     }
 
     #[test]
@@ -1220,6 +1715,62 @@ start_overlap_leaves: 1024
         assert_eq!(config.retry_initial_delay_ms, 1000);
     }
 
+    fn names_mode(nats_enabled: bool, streams: StreamConfig) -> Config {
+        Config {
+            ct_log: CtLogConfig {
+                names_tiles: NamesTiles::Prefer,
+                ..CtLogConfig::default()
+            },
+            nats: NatsConfig {
+                enabled: nats_enabled,
+                ..NatsConfig::default()
+            },
+            streams,
+            ..test_config()
+        }
+    }
+
+    fn domains_only() -> StreamConfig {
+        StreamConfig {
+            full: false,
+            lite: false,
+            domains_only: true,
+            v2: false,
+        }
+    }
+
+    /// A names tile carries no certificate, so the durable output has no v2
+    /// record to publish. Accepting the pair would run a server that reports
+    /// JetStream as enabled while names-serving logs published nothing.
+    #[test]
+    fn names_tiles_cannot_be_combined_with_the_durable_output() {
+        let Err(errors) = names_mode(true, domains_only()).validate() else {
+            panic!("names_tiles + nats must not validate");
+        };
+        assert!(
+            errors
+                .iter()
+                .any(|e| e.field == "ct_log.names_tiles" && e.message.contains("nats.enabled")),
+            "{errors:?}"
+        );
+
+        assert!(names_mode(false, domains_only()).validate().is_ok());
+    }
+
+    #[test]
+    fn names_tiles_requires_domains_only_to_be_the_sole_stream() {
+        for streams in [
+            StreamConfig { full: true, ..domains_only() },
+            StreamConfig { lite: true, ..domains_only() },
+            StreamConfig { v2: true, ..domains_only() },
+        ] {
+            assert!(
+                names_mode(false, streams).validate().is_err(),
+                "names tiles cannot feed the certificate streams"
+            );
+        }
+    }
+
     #[test]
     fn test_validate_start_overlap_leaves_bound() {
         let config = Config {
@@ -1235,6 +1786,42 @@ start_overlap_leaves: 1024
         assert!(errors
             .iter()
             .any(|e| e.field == "ct_log.start_overlap_leaves"));
+    }
+
+    #[test]
+    fn test_validate_partial_tile_wait_bound() {
+        let at = |secs| Config {
+            ct_log: CtLogConfig {
+                partial_tile_wait_secs: secs,
+                ..CtLogConfig::default()
+            },
+            ..test_config()
+        };
+        assert!(at(0).validate().is_ok());
+        assert!(at(MAX_PARTIAL_TILE_WAIT_SECS).validate().is_ok());
+        let errors = at(MAX_PARTIAL_TILE_WAIT_SECS + 1).validate().unwrap_err();
+        assert!(errors
+            .iter()
+            .any(|e| e.field == "ct_log.partial_tile_wait_secs"));
+    }
+
+    #[test]
+    fn test_validate_catchup_lag_minimums() {
+        let with = |entries, secs| Config {
+            ct_log: CtLogConfig {
+                max_catchup_lag_entries: entries,
+                max_catchup_lag_secs: secs,
+                ..CtLogConfig::default()
+            },
+            ..test_config()
+        };
+        assert!(with(0, 0).validate().is_ok());
+        assert!(with(MIN_CATCHUP_LAG_ENTRIES, MIN_CATCHUP_LAG_SECS).validate().is_ok());
+        let errors = with(MIN_CATCHUP_LAG_ENTRIES - 1, MIN_CATCHUP_LAG_SECS - 1)
+            .validate()
+            .unwrap_err();
+        assert!(errors.iter().any(|e| e.field == "ct_log.max_catchup_lag_entries"));
+        assert!(errors.iter().any(|e| e.field == "ct_log.max_catchup_lag_secs"));
     }
 
     #[test]

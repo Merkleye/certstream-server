@@ -38,11 +38,121 @@ struct LogHealthInner {
     current_backoff_ms: u64,
 }
 
-/// Issue #9: AtomicU8 mirrors inner.circuit for a lock-free fast path in should_attempt().
-/// The common case (Closed) reads one atomic without touching the Mutex at all.
+/// Mirror of `inner.circuit`, kept in sync under the same lock. Lets the
+/// common Closed case be read without touching the Mutex.
 const CIRCUIT_CLOSED: u8 = 0;
 const CIRCUIT_OPEN: u8 = 1;
 const CIRCUIT_HALF_OPEN: u8 = 2;
+
+/// Full responses in a row before the get-entries window is grown by a
+/// quarter; growing rebuilds the pipeline, so it is not done on every response.
+const GROW_AFTER_FULL: u32 = 16;
+
+/// Follows what the server serves per get-entries call. A short response sets
+/// the window to what was served; a run of full ones grows it. Returns whether
+/// the pipeline must be rebuilt, because its prefetched windows were sized for
+/// the old window.
+fn adapt_window(
+    window: &mut u64,
+    full_streak: &mut u32,
+    served: u64,
+    requested: u64,
+    max_window: u64,
+    more_to_read: bool,
+) -> bool {
+    if served < requested {
+        *full_streak = 0;
+        if more_to_read {
+            *window = served.max(1);
+        }
+        return true;
+    }
+    if *window < max_window {
+        *full_streak += 1;
+        if *full_streak >= GROW_AFTER_FULL {
+            *full_streak = 0;
+            *window = (*window + *window / 4 + 1).min(max_window);
+            return true;
+        }
+    }
+    false
+}
+
+/// How far behind the head a watcher with no saved position starts, and where
+/// a catch-up jump resumes.
+const FRESH_START_OVERLAP: u64 = 1000;
+
+/// Shortest page boundary worth learning; a shorter run of zero bits in the
+/// index a response stopped at is as likely to be chance as a boundary.
+const MIN_PAGE_BOUNDARY: u64 = 32;
+
+/// Full responses after which a learned boundary is doubled, so one transient
+/// short response cannot pin a 256-page log to 32-entry requests for good.
+const REPROBE_AFTER_FULL: u32 = 1024;
+
+/// Where a log cuts get-entries pages: Sectigo, DigiCert and Cloudflare at
+/// multiples of 256, Google and TrustAsia of 32. A request that starts mid-page
+/// gets the tail only, and following tails with `adapt_window` shrinks the window.
+#[derive(Default, Clone, Copy)]
+struct PageBoundary {
+    /// Requests never cross a multiple of this; 0 until two cuts agree.
+    unit: u64,
+    /// Boundary suggested by the previous short response, not yet confirmed.
+    candidate: u64,
+    full_streak: u32,
+}
+
+impl PageBoundary {
+    /// Whether a response was cut on a page boundary, which is no reason to
+    /// shrink the window. The unit is the largest power of two dividing every cut.
+    fn observe(
+        &mut self,
+        start: u64,
+        served: u64,
+        requested: u64,
+        max_unit: u64,
+        more_to_read: bool,
+    ) -> bool {
+        if !more_to_read {
+            return false;
+        }
+        if served >= requested {
+            if self.unit != 0 && self.unit < max_unit {
+                self.full_streak += 1;
+                if self.full_streak >= REPROBE_AFTER_FULL {
+                    self.full_streak = 0;
+                    self.unit = (self.unit * 2).min(max_unit);
+                }
+            }
+            return false;
+        }
+        let cut = start + served;
+        let unit = (cut & cut.wrapping_neg()).min(max_unit);
+        if unit < MIN_PAGE_BOUNDARY {
+            *self = Self::default();
+            return false;
+        }
+        match (self.unit, self.candidate) {
+            (0, 0) => self.candidate = unit,
+            (0, candidate) => {
+                self.unit = candidate.min(unit);
+                self.candidate = 0;
+            }
+            (known, _) => self.unit = known.min(unit),
+        }
+        self.full_streak = 0;
+        true
+    }
+
+    /// Last index of the request that starts at `start`.
+    fn request_end(&self, start: u64, window: u64, last: u64) -> u64 {
+        let end = (start + window - 1).min(last);
+        match self.unit {
+            0 => end,
+            unit => end.min((start / unit + 1) * unit - 1),
+        }
+    }
+}
 
 pub struct LogHealth {
     inner: parking_lot::Mutex<LogHealthInner>,
@@ -60,7 +170,7 @@ impl LogHealth {
     const MIN_BACKOFF_MS: u64 = 1000;
     const MAX_BACKOFF_MS: u64 = 60000;
     const CIRCUIT_RESET_MS: u64 = 30000;
-    pub const RATE_LIMIT_BACKOFF_MS: u64 = 30_000;
+    pub const RATE_LIMIT_BACKOFF_MS: u64 = 5_000;
 
     pub fn new() -> Self {
         Self {
@@ -115,54 +225,13 @@ impl LogHealth {
         }
     }
 
-    pub fn record_rate_limit(&self, unhealthy_threshold: u32) {
+    /// Record a 429 with the backoff from `Retry-After` (see `parse_retry_after`).
+    /// A 429 says nothing about the log's health, so it never opens the circuit.
+    pub fn record_rate_limit(&self, backoff_ms: u64) {
         let mut s = self.inner.lock();
         s.consecutive_successes = 0;
         s.total_errors = s.total_errors.saturating_add(1);
-        s.consecutive_failures = s.consecutive_failures.saturating_add(1);
-        s.current_backoff_ms = Self::RATE_LIMIT_BACKOFF_MS;
-
-        let half_threshold = (unhealthy_threshold / 2).max(1);
-        if s.consecutive_failures >= unhealthy_threshold {
-            s.status = HealthStatus::Unhealthy;
-            if s.circuit != CircuitState::Open {
-                s.circuit = CircuitState::Open;
-                s.circuit_opened_at = Some(Instant::now());
-                self.circuit_fast.store(CIRCUIT_OPEN, Ordering::Release);
-            }
-        } else if s.consecutive_failures >= half_threshold {
-            s.status = HealthStatus::Degraded;
-        }
-    }
-
-    /// Record a 429/rate-limit using the backoff duration the server gave us in
-    /// its `Retry-After` header (parsed + clamped by
-    /// [`crate::ct::normalize::parse_retry_after`]). `backoff_ms` is already
-    /// canonicalized; the caller passes `RATE_LIMIT_BACKOFF_MS` (30s) when the
-    /// header is absent or unparseable.
-    pub fn record_rate_limit_with_ms(&self, unhealthy_threshold: u32, backoff_ms: u64) {
-        if backoff_ms == Self::RATE_LIMIT_BACKOFF_MS {
-            self.record_rate_limit(unhealthy_threshold);
-            return;
-        }
-
-        let mut s = self.inner.lock();
-        s.consecutive_successes = 0;
-        s.total_errors = s.total_errors.saturating_add(1);
-        s.consecutive_failures = s.consecutive_failures.saturating_add(1);
         s.current_backoff_ms = backoff_ms;
-
-        let half_threshold = (unhealthy_threshold / 2).max(1);
-        if s.consecutive_failures >= unhealthy_threshold {
-            s.status = HealthStatus::Unhealthy;
-            if s.circuit != CircuitState::Open {
-                s.circuit = CircuitState::Open;
-                s.circuit_opened_at = Some(Instant::now());
-                self.circuit_fast.store(CIRCUIT_OPEN, Ordering::Release);
-            }
-        } else if s.consecutive_failures >= half_threshold {
-            s.status = HealthStatus::Degraded;
-        }
     }
 
     pub fn is_healthy(&self) -> bool {
@@ -188,10 +257,9 @@ impl LogHealth {
         self.inner.lock().circuit
     }
 
-    /// Issue #9: Lock-free fast path for the common Closed/HalfOpen case.
-    /// Only acquires the Mutex when the circuit is Open (rare), to check the timeout
-    /// and potentially transition to HalfOpen. The AtomicU8 is always kept in sync
-    /// with `inner.circuit` under the lock.
+    /// Reads the mirrored state for the common Closed/HalfOpen case and takes
+    /// the Mutex only when the circuit is Open, to check the timeout and
+    /// possibly transition to HalfOpen.
     pub fn should_attempt(&self) -> bool {
         match self.circuit_fast.load(Ordering::Acquire) {
             CIRCUIT_CLOSED | CIRCUIT_HALF_OPEN => true, // ← ~1ns, no lock
@@ -239,6 +307,8 @@ pub async fn run_watcher_with_cache(log: CtLog, ctx: WatcherContext) {
         tracker,
         shutdown,
         dedup,
+        filters,
+        nats,
         rate_limiter,
         streams,
         issuer_cache: _, // RFC6962 watcher doesn't use the issuer cache (no /issuer/ endpoint).
@@ -267,10 +337,33 @@ pub async fn run_watcher_with_cache(log: CtLog, ctx: WatcherContext) {
     let log_name = log.description.clone();
     let source_id = super::normalize::source_id(log.log_id.as_deref(), &base_url);
     let log_id_label = log.log_id.clone().unwrap_or_default();
+    let nats_subject = nats.as_ref().map(|_| {
+        format!(
+            "certstream.{}.{}",
+            crate::ct::static_ct::subject_token(&log.operator),
+            crate::ct::static_ct::subject_token(&log.description)
+        )
+    });
+    let log_id_for_msgs: Arc<str> = Arc::from(
+        log.log_id
+            .as_deref()
+            .filter(|id| !id.is_empty())
+            .unwrap_or(base_url.as_str()),
+    );
+
     let source = Arc::new(Source {
         name: Arc::from(log.description.as_str()),
         url: Arc::from(base_url.as_str()),
+        log_id: log.log_id.as_deref().map(Arc::from),
+        operator: Arc::from(log.operator_name()),
+        log_type: "rfc6962",
     });
+    // RFC 6962 logs serve no checkpoint, so there is no checkpoint signature
+    // to verify — that is a different answer from "we did not check".
+    let verification = crate::models::Verification {
+        checkpoint_signature: crate::models::VerificationState::NotApplicable,
+        inclusion: crate::models::VerificationState::Unverified,
+    };
 
     metrics::gauge!(
         "certstream_ct_runtime_log_info",
@@ -284,17 +377,23 @@ pub async fn run_watcher_with_cache(log: CtLog, ctx: WatcherContext) {
 
     let health = Arc::new(LogHealth::new());
     let poll_interval = Duration::from_millis(config.poll_interval_ms);
+    let mut unchanged_polls: u32 = 0;
     let timeout = Duration::from_secs(config.request_timeout_secs);
     let fetch_concurrency = config.fetch_concurrency.max(1) as usize;
     // Entries requested per get-entries call. Starts at the configured batch
-    // size; shrinks to the server's observed page size when it clamps (so the
-    // pipelined windows stay aligned) and probes back up on full responses.
+    // size; follows the server's page size (see `adapt_window`).
     let mut effective_batch: u64 = config.batch_size.max(1);
+    let mut full_streak: u32 = 0;
+    let mut boundary = PageBoundary::default();
+    // Submission time of the newest entry read, for `max_catchup_lag_secs`.
+    let mut newest_read: Option<f64> = None;
+    // When the watcher last fell behind its log's head; None while caught up.
+    let mut behind_since: Option<f64> = None;
 
-    // Per-watcher reusable JSON parse buffer. Pre-1.5.0 every get-entries
-    // response did `let mut v = b.to_vec();` — a fresh ~1.5 MB allocation
-    // per poll (256 entries × ~5 KB). Reusing the buffer keeps the capacity
-    // stable after the first response and turns the hottest transient
+    // Per-watcher reusable JSON parse buffer. A fresh `to_vec()` per
+    // get-entries response is a multi-hundred-KB allocation per poll; reusing
+    // the buffer keeps the capacity stable after the first response and turns
+    // the hottest transient
     // allocator (heap profile: ~16 MB across 30 watchers) into a one-time
     // amortised cost.
     #[cfg(feature = "simd")]
@@ -307,8 +406,8 @@ pub async fn run_watcher_with_cache(log: CtLog, ctx: WatcherContext) {
     #[cfg(feature = "simd")]
     const JSON_BUF_RETAIN_MAX: usize = 512 * 1024;
 
-    // Issue #3: Pre-register metric counter handles — eliminates one String allocation
-    // per certificate in the hot loop. The handle captures the label at startup time.
+    // Metric handles are registered once, with their labels, so the hot loop
+    // does not allocate a label string per certificate.
     let counter_messages = metrics::counter!(
         "certstream_messages_sent",
         "log" => log_name.clone(),
@@ -338,12 +437,10 @@ pub async fn run_watcher_with_cache(log: CtLog, ctx: WatcherContext) {
     // every poll / health check.
     let sth_url = format!("{}/ct/v1/get-sth", base_url);
 
-    // P1 fix: RFC6962 tree_size rollback guard, parallel to static_ct.rs's
-    // (which #5 introduced). RFC6962 STH tree_size is monotonically
-    // non-decreasing; a shrinking value means operator bug, replica
-    // inconsistency, or MITM. Pre-1.5.0 RFC6962 silently followed any
-    // tree_size — only static-CT had the guard. Re-seed from persisted state
-    // so the protection survives restarts.
+    // Rollback guard, matching the static-CT watcher's. An RFC 6962 STH
+    // tree_size is monotonically non-decreasing; a shrinking value means an
+    // operator bug, an inconsistent replica, or a MITM. Re-seeded from
+    // persisted state so the guard survives a restart.
     let mut high_water_tree_size: u64 = state_manager.get_tree_size(&base_url).unwrap_or(0);
 
     let mut current_index = if let Some(saved_index) = state_manager.get_index(&base_url) {
@@ -370,18 +467,24 @@ pub async fn run_watcher_with_cache(log: CtLog, ctx: WatcherContext) {
         .await
         {
             Ok(size) => {
-                let start = size.saturating_sub(1000);
+                let start = size.saturating_sub(FRESH_START_OVERLAP);
                 info!(log = %log.description, tree_size = size, starting_at = start, "starting fresh");
                 start
             }
             // H-1 fix: do not silently start from 0 — let the supervisor restart us.
             Err(e) => {
-                error!(log = %log.description, error = %e, "failed to get initial tree size after retries, exiting watcher");
+                error!(log = %log.description, error = %e, "failed to get initial tree size after retries; the supervisor will start the watcher again");
                 metrics::counter!("certstream_worker_init_failures").increment(1);
                 return;
             }
         }
     };
+
+    // The durable output's acknowledged position starts where this watcher
+    // does, so the contiguous prefix has something to grow from.
+    if let Some(sink) = &nats {
+        sink.acks.resume_at(&base_url, current_index);
+    }
 
     loop {
         if shutdown.is_cancelled() {
@@ -402,10 +505,11 @@ pub async fn run_watcher_with_cache(log: CtLog, ctx: WatcherContext) {
             debug!(log = %log.description, errors = health.total_errors(), "log is unhealthy, waiting for recovery check");
             sleep(Duration::from_secs(config.health_check_interval_secs)).await;
 
-            // P1 fix: pre-1.5.0 this matched only Ok(_) vs Err(_), so a 5xx
-            // or 429 response marked the log healthy and immediately entered
-            // the get-entries loop — which failed again, oscillating between
-            // healthy and unhealthy without ever backing off properly.
+            // The status has to be inspected, not just the transport result:
+            // treating a 5xx or 429 as healthy sends the watcher straight back
+            // into the get-entries loop, which fails again, and the log
+            // oscillates between healthy and unhealthy without ever backing
+            // off.
             match client.get(&sth_url).timeout(timeout).send().await {
                 Ok(resp) if resp.status().is_success() => {
                     health.record_success(config.healthy_threshold);
@@ -437,8 +541,8 @@ pub async fn run_watcher_with_cache(log: CtLog, ctx: WatcherContext) {
                     if status.as_u16() == 429 {
                         let retry_after_ms =
                             super::normalize::parse_retry_after(resp.headers(), &log.description);
-                        health
-                            .record_rate_limit_with_ms(config.unhealthy_threshold, retry_after_ms);
+                        health.record_rate_limit(retry_after_ms);
+                        super::note_rate_limited(&rate_limiter);
                         metrics::counter!(
                             "certstream_ct_log_rate_limited_total",
                             "log" => log_name.clone(),
@@ -472,16 +576,15 @@ pub async fn run_watcher_with_cache(log: CtLog, ctx: WatcherContext) {
             }
         };
 
-        // RFC6962 rollback guard (parity with static_ct). Logged at debug —
-        // some replicas flap between adjacent tree_size values, and the
-        // certstream_rfc6962_tree_size_rollbacks metric already tracks each
-        // occurrence for alerting.
+        // Replicas behind a load balancer serve heads of different ages, so a
+        // smaller tree_size is routine. Entries below it are published, so read
+        // up to it; the high water mark only rises, and it costs the log nothing.
         if tree_size < high_water_tree_size {
             debug!(
                 log = %log.description,
                 got = tree_size,
                 high_water = high_water_tree_size,
-                "tree_size went backwards; refusing to advance"
+                "tree_size went backwards; reading up to the older head"
             );
             metrics::counter!(
                 "certstream_rfc6962_tree_size_rollbacks",
@@ -489,11 +592,9 @@ pub async fn run_watcher_with_cache(log: CtLog, ctx: WatcherContext) {
                 "source_id" => source_id.clone()
             )
             .increment(1);
-            health.record_failure(config.unhealthy_threshold);
-            sleep(health.get_backoff()).await;
-            continue;
         }
-        high_water_tree_size = tree_size;
+        high_water_tree_size = high_water_tree_size.max(tree_size);
+        let head_polled = std::time::Instant::now();
 
         if current_index >= tree_size {
             // Caught up — idle point. If the last catch-up left a burst-sized
@@ -506,8 +607,39 @@ pub async fn run_watcher_with_cache(log: CtLog, ctx: WatcherContext) {
             if json_buf.capacity() > JSON_BUF_RETAIN_MAX {
                 json_buf = Vec::new();
             }
-            sleep(poll_interval).await;
+            behind_since = None;
+            sleep(super::idle_poll_delay(poll_interval, unchanged_polls, poll_interval * 4)).await;
+            unchanged_polls = unchanged_polls.saturating_add(1);
             continue;
+        }
+        unchanged_polls = 0;
+
+        let now_secs = chrono::Utc::now().timestamp_millis() as f64 / 1000.0;
+        if current_index < tree_size {
+            behind_since.get_or_insert(now_secs);
+        }
+        if let Some(target) = super::catch_up_target(
+            config.max_catchup_lag_entries,
+            config.max_catchup_lag_secs,
+            current_index,
+            tree_size,
+            tree_size.saturating_sub(FRESH_START_OVERLAP),
+            super::catch_up_delay(now_secs, newest_read, behind_since),
+        ) {
+            super::note_skipped(&log_name, &source_id, current_index, target);
+            if let Some(sink) = &nats {
+                let log_key: Arc<str> = Arc::from(base_url.as_str());
+                sink.acks.record_skipped_range(&log_key, current_index, target);
+            }
+            current_index = target;
+            state_manager.update_index(&base_url, current_index, tree_size);
+            tracker.update(
+                &base_url,
+                health.status(),
+                current_index,
+                tree_size,
+                health.total_errors(),
+            );
         }
 
         // Drain every batch available under this STH before re-polling
@@ -531,11 +663,13 @@ pub async fn run_watcher_with_cache(log: CtLog, ctx: WatcherContext) {
             // the processing loop detects that, shrinks `effective_batch` to
             // what the server actually serves, and rebuilds the pipeline from
             // the true index.
+            let page = boundary;
             let mut in_flight = futures::stream::iter(
-                (0u64..)
-                    .map(move |i| drain_start + i * window)
-                    .take_while(move |s| *s <= end_inclusive)
-                    .map(move |s| (s, (s + window - 1).min(end_inclusive))),
+                std::iter::successors(Some(drain_start), move |s| {
+                    Some(page.request_end(*s, window, end_inclusive) + 1)
+                })
+                .take_while(move |s| *s <= end_inclusive)
+                .map(move |s| (s, page.request_end(s, window, end_inclusive))),
             )
             .map(|(start, end)| {
                 let client = client.clone();
@@ -578,13 +712,14 @@ pub async fn run_watcher_with_cache(log: CtLog, ctx: WatcherContext) {
                 debug_assert_eq!(batch_start, current_index);
 
                 let body = match outcome {
-                    super::FetchOutcome::Body(b) => b,
+                    super::FetchOutcome::Body(b) => {
+                        super::note_success(&rate_limiter);
+                        b
+                    }
                     super::FetchOutcome::Http(status, retry_after) => {
                         if let Some(retry_after_ms) = retry_after {
-                            health.record_rate_limit_with_ms(
-                                config.unhealthy_threshold,
-                                retry_after_ms,
-                            );
+                            health.record_rate_limit(retry_after_ms);
+                            super::note_rate_limited(&rate_limiter);
                             metrics::counter!(
                                 "certstream_ct_log_rate_limited_total",
                                 "log" => log_name.clone(),
@@ -593,16 +728,12 @@ pub async fn run_watcher_with_cache(log: CtLog, ctx: WatcherContext) {
                             )
                             .increment(1);
                             debug!(log = %log.description, retry_after_ms, "rate limited by CT log, backing off");
-                        } else if status.as_u16() == 400 {
-                            // Entries not yet available — skip ahead to tree_size
-                            debug!(log = %log.description, start = batch_start, end = end,
-                                "entries not available (400), skipping to tree head");
-                            current_index = tree_size;
-                            sleep(poll_interval).await;
-                            break 'drain;
                         } else {
+                            // Every window ends below the STH's tree_size, so even a 400
+                            // is a failed read of published entries: retry, never skip.
                             health.record_failure(config.unhealthy_threshold);
-                            debug!(log = %log.description, status = %status, "CT log returned error");
+                            debug!(log = %log.description, status = %status,
+                                start = batch_start, end = end, "CT log returned error");
                         }
                         sleep(health.get_backoff()).await;
                         break 'drain;
@@ -615,9 +746,9 @@ pub async fn run_watcher_with_cache(log: CtLog, ctx: WatcherContext) {
                     }
                 };
 
-                // Issue #14: simd-json for 2-4× faster deserialization of the entries
-                // response — the largest JSON payload in the hot path. simd_json::from_slice
-                // requires &mut [u8] (it scribbles over the buffer for string escaping),
+                // simd-json for the entries response, the largest JSON payload
+                // in the hot path. `simd_json::from_slice` requires `&mut [u8]`
+                // (it rewrites the buffer in place for string escaping),
                 // so we copy into the per-watcher reusable Vec (processing is
                 // sequential even though fetching is pipelined, so one buffer
                 // still suffices).
@@ -667,6 +798,12 @@ pub async fn run_watcher_with_cache(log: CtLog, ctx: WatcherContext) {
                         let job_cache = Arc::clone(&cache);
                         let job_stats = Arc::clone(&stats);
                         let job_streams = Arc::clone(&streams);
+                        let job_retain_leaf = filters.active();
+                        let job_durable = nats.is_some();
+                        let job_nats_subject = nats_subject.clone().unwrap_or_default();
+                        let job_log_url: Arc<str> = Arc::from(base_url.as_str());
+                        let job_log_key = log_id_for_msgs.clone();
+                        let job_verification = verification;
                         let job_source = Arc::clone(&source);
                         let job_counter_messages = counter_messages.clone();
                         let job_counter_parse_failures = counter_parse_failures.clone();
@@ -678,6 +815,17 @@ pub async fn run_watcher_with_cache(log: CtLog, ctx: WatcherContext) {
                         let full_stream_enabled = streams.full;
                         let join = tokio::task::spawn_blocking(move || {
                             let mut max_index_seen = batch_start;
+                            let mut newest_submission = 0.0f64;
+                            let mut durable: Vec<crate::nats::Record> = Vec::new();
+                            let mut skipped: Vec<u64> = Vec::new();
+                            let targets = crate::ct::BroadcastTargets {
+                                tx: &job_tx,
+                                cache: &job_cache,
+                                stats: &job_stats,
+                                messages_counter: &job_counter_messages,
+                                streams: &job_streams,
+                                retain_leaf: job_retain_leaf,
+                            };
                             for (i, entry) in entries.into_iter().enumerate() {
                                 let cert_index = batch_start + i as u64;
                                 max_index_seen = max_index_seen.max(cert_index);
@@ -690,21 +838,30 @@ pub async fn run_watcher_with_cache(log: CtLog, ctx: WatcherContext) {
                                     None => {
                                         debug!(log = %job_log_name, index = cert_index, "skipped unparseable cert");
                                         job_counter_parse_failures.increment(1);
+                                        // Nothing will ever be published for
+                                        // this index, so settle it or the
+                                        // durable position stops here.
+                                        skipped.push(cert_index);
                                         continue;
                                     }
                                 };
 
-                                if !job_dedup.is_new(&parsed.leaf_cert.sha256_raw) {
+                                let is_new = job_dedup.is_new(&parsed.leaf_cert.sha256_raw);
+                                if !is_new && !job_durable {
                                     continue;
                                 }
 
                                 // Deferred chain parsing: only for entries that
-                                // passed dedup, and only when the `full` stream —
-                                // the sole consumer of `chain` — is enabled.
-                                let chain = full_stream_enabled.then(|| parsed.parse_chain());
+                                // reach a subscriber, and only when the `full`
+                                // stream — the sole consumer of `chain` — is
+                                // enabled.
+                                let chain =
+                                    (is_new && full_stream_enabled).then(|| parsed.parse_chain());
 
                                 let seen = chrono::Utc::now().timestamp_millis() as f64 / 1000.0;
-                                // Issue #2: wrap in Arc once; share between CachedCert and CertificateData.
+                                newest_submission =
+                                    newest_submission.max(parsed.submission_timestamp);
+                                // Wrapped once and shared with the cache entry.
                                 let leaf = Arc::new(parsed.leaf_cert);
                                 let cached = build_cached_cert(
                                     Arc::clone(&leaf),
@@ -727,17 +884,33 @@ pub async fn run_watcher_with_cache(log: CtLog, ctx: WatcherContext) {
                                         seen,
                                         submission_timestamp: parsed.submission_timestamp,
                                         source: Arc::clone(&job_source),
+                                        verification: job_verification,
                                     },
                                 };
-                                broadcast_cert(
-                                    msg,
-                                    &job_tx,
-                                    &job_cache,
-                                    cached,
-                                    &job_stats,
-                                    &job_counter_messages,
-                                    &job_streams,
-                                );
+                                // Published before the live dedup is applied.
+                                // Dedup collapses one certificate seen in
+                                // several logs, but a durable record is
+                                // addressed by (log_id, index) — each log's
+                                // entry is a distinct record, and dropping the
+                                // second one would leave a permanent hole in
+                                // that log's position. JetStream deduplicates
+                                // identical republishes by message id.
+                                if job_durable {
+                                    match msg.to_v2_json() {
+                                        Ok(json) => durable.push(crate::nats::Record {
+                                            log_url: Arc::clone(&job_log_url),
+                                            msg_id: format!("{job_log_key}:{cert_index}"),
+                                            index: cert_index,
+                                            subject: job_nats_subject.clone(),
+                                            payload: bytes::Bytes::from(json),
+                                        }),
+                                        Err(_) => skipped.push(cert_index),
+                                    }
+                                }
+
+                                if is_new {
+                                    broadcast_cert(msg, cached, &targets);
+                                }
                             }
 
                             // Checkpoint INSIDE the job: if the supervisor's
@@ -746,6 +919,12 @@ pub async fn run_watcher_with_cache(log: CtLog, ctx: WatcherContext) {
                             // blocking task still runs to completion — the
                             // broadcasts above and this index persist stay
                             // atomic, so a restart doesn't replay the batch.
+                            crate::ct::record_ingest_delay(
+                                &job_log_name,
+                                newest_submission,
+                                chrono::Utc::now().timestamp_millis() as f64 / 1000.0,
+                            );
+
                             let next_index = max_index_seen + 1;
                             job_state_manager.update_index(&job_base_url, next_index, tree_size);
                             job_tracker.update(
@@ -755,9 +934,9 @@ pub async fn run_watcher_with_cache(log: CtLog, ctx: WatcherContext) {
                                 tree_size,
                                 job_health.total_errors(),
                             );
-                            max_index_seen
+                            (max_index_seen, durable, skipped, newest_submission)
                         });
-                        let max_index_seen = match join.await {
+                        let (max_index_seen, durable, skipped, newest_submission) = match join.await {
                             Ok(v) => v,
                             // Re-raise worker panics so the supervisor's
                             // catch_unwind recovery path in main.rs still fires.
@@ -766,29 +945,59 @@ pub async fn run_watcher_with_cache(log: CtLog, ctx: WatcherContext) {
                             Err(_) => break 'drain,
                         };
 
+                        // Queued after the broadcast, awaited before the next
+                        // window: under `on_full: block` this is where ingest
+                        // slows to match durable storage.
+                        if let Some(sink) = &nats {
+                            let log_key: Arc<str> = Arc::from(base_url.as_str());
+                            for index in skipped {
+                                sink.acks.record_skipped(&log_key, index);
+                            }
+                            for record in durable {
+                                sink.publish(record).await;
+                            }
+                        }
+
                         debug!(log = %log_name, count = count, "fetched entries");
                         current_index = max_index_seen + 1;
+                        if newest_submission > 0.0 {
+                            newest_read = Some(newest_submission);
+                        }
 
                         let requested = end - batch_start + 1;
-                        if (count as u64) < requested {
-                            if current_index < tree_size {
-                                // Server clamps below our window — adopt its
-                                // page size and rebuild the pipeline from the
-                                // true index (the prefetched windows ahead of
-                                // us assumed full responses and are stale).
-                                effective_batch = (count as u64).max(1);
+                        let served = count as u64;
+                        let before = effective_batch;
+                        if boundary.observe(
+                            batch_start,
+                            served,
+                            requested,
+                            config.batch_size,
+                            current_index < tree_size,
+                        ) {
+                            effective_batch = config.batch_size.max(1);
+                            full_streak = 0;
+                            break;
+                        }
+                        if adapt_window(
+                            &mut effective_batch,
+                            &mut full_streak,
+                            served,
+                            requested,
+                            config.batch_size,
+                            current_index < tree_size,
+                        ) {
+                            if served < requested && effective_batch != before {
                                 debug!(
                                     log = %log_name,
-                                    served = count,
+                                    served,
                                     requested,
                                     "short get-entries response; realigning fetch window"
                                 );
                             }
                             break;
-                        } else if effective_batch < config.batch_size {
-                            // Server kept up with the current window — probe
-                            // a larger page again on the next pipeline build.
-                            effective_batch = (effective_batch * 2).min(config.batch_size);
+                        }
+                        if head_polled.elapsed() >= super::HEAD_REFRESH_EVERY {
+                            break 'drain;
                         }
                     }
                     Err(ref e) => {
@@ -800,12 +1009,150 @@ pub async fn run_watcher_with_cache(log: CtLog, ctx: WatcherContext) {
                 }
             }
         }
+
+        // DigiCert signs a fresh head per request, so a caught-up watcher is
+        // never idle at the top of the loop; pace it like the static-CT loop.
+        if current_index >= tree_size {
+            behind_since = None;
+            sleep(poll_interval).await;
+        }
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn window_follows_a_short_response_and_rebuilds() {
+        let (mut window, mut streak) = (1024, 5);
+        assert!(adapt_window(&mut window, &mut streak, 160, 1024, 1024, true));
+        assert_eq!((window, streak), (160, 0));
+    }
+
+    #[test]
+    fn window_is_kept_when_a_short_response_ends_the_log() {
+        let (mut window, mut streak) = (160, 0);
+        assert!(adapt_window(&mut window, &mut streak, 40, 160, 1024, false));
+        assert_eq!(window, 160);
+    }
+
+    #[test]
+    fn window_grows_after_a_run_of_full_responses() {
+        let (mut window, mut streak) = (4, 0);
+        for _ in 0..GROW_AFTER_FULL - 1 {
+            assert!(!adapt_window(&mut window, &mut streak, 4, 4, 1024, true));
+        }
+        assert!(adapt_window(&mut window, &mut streak, 4, 4, 1024, true));
+        assert_eq!((window, streak), (6, 0));
+    }
+
+    #[test]
+    fn window_recovers_from_a_tiny_page_up_to_the_configured_size() {
+        let (mut window, mut streak) = (4, 0);
+        let mut rebuilds = 0;
+        while window < 1024 {
+            let asked = window;
+            if adapt_window(&mut window, &mut streak, asked, asked, 1024, true) {
+                rebuilds += 1;
+            }
+        }
+        assert_eq!(window, 1024);
+        assert!(rebuilds < 40, "{rebuilds} rebuilds");
+        assert!(!adapt_window(&mut window, &mut streak, 1024, 1024, 1024, true));
+    }
+
+    /// Reads `from..to` the way the drain loop does, one request at a time,
+    /// against a server whose page for a request is `serve(start, requested)`.
+    fn read_all(serve: impl Fn(u64, u64) -> u64, from: u64, to: u64) -> (u64, PageBoundary) {
+        let (mut window, mut streak, mut boundary) = (1024, 0, PageBoundary::default());
+        let (mut index, mut requests) = (from, 0);
+        while index < to {
+            let end = boundary.request_end(index, window, to - 1);
+            let requested = end - index + 1;
+            let served = serve(index, requested);
+            let more = index + served < to;
+            if boundary.observe(index, served, requested, 1024, more) {
+                (window, streak) = (1024, 0);
+            } else {
+                adapt_window(&mut window, &mut streak, served, requested, 1024, more);
+            }
+            index += served;
+            requests += 1;
+        }
+        (requests, boundary)
+    }
+
+    fn paged_at(unit: u64) -> impl Fn(u64, u64) -> u64 {
+        move |start, requested| requested.min(unit - start % unit)
+    }
+
+    #[test]
+    fn a_256_page_log_is_read_a_page_per_request_from_any_start() {
+        for from in [0, 64, 137, 255, 328_950_000] {
+            let (requests, boundary) = read_all(paged_at(256), from, from + 100_000);
+            assert_eq!(boundary.unit, 256);
+            assert!(requests <= 100_000 / 256 + 4, "{requests} requests from {from}");
+        }
+    }
+
+    #[test]
+    fn a_32_page_log_is_read_a_page_per_request() {
+        let (requests, boundary) = read_all(paged_at(32), 436_900_100, 436_900_100 + 50_000);
+        assert_eq!(boundary.unit, 32);
+        assert!(requests <= 50_000 / 32 + 4, "{requests} requests");
+    }
+
+    #[test]
+    fn a_256_page_log_recovers_from_one_short_response_on_a_32_multiple() {
+        let from = 583_548_672;
+        let glitch = std::cell::Cell::new(Some(from + 10 * 256 + 32));
+        let serve = |start: u64, requested: u64| match glitch.get() {
+            Some(cut) if (start..start + requested).contains(&cut) => {
+                glitch.set(None);
+                cut - start
+            }
+            _ => paged_at(256)(start, requested),
+        };
+        let (requests, boundary) = read_all(serve, from, from + 1_000_000);
+        assert_eq!(boundary.unit, 256);
+        assert!(requests < 1_000_000 / 128, "{requests} requests");
+    }
+
+    #[test]
+    fn a_log_with_unaligned_pages_keeps_following_the_window() {
+        let capped = |_, requested: u64| requested.min(15);
+        let (requests, boundary) = read_all(capped, 1_000_003, 1_000_003 + 30_000);
+        assert_eq!(boundary.unit, 0);
+        assert!(requests < 30_000 / 15 + 100, "{requests} requests");
+    }
+
+    #[test]
+    fn a_short_response_that_ends_the_log_teaches_nothing() {
+        let mut boundary = PageBoundary::default();
+        assert!(!boundary.observe(0, 64, 1024, 1024, false));
+        assert_eq!((boundary.unit, boundary.candidate), (0, 0));
+    }
+
+    #[test]
+    fn a_cut_off_the_boundary_forgets_what_was_learned() {
+        let mut boundary = PageBoundary::default();
+        assert!(boundary.observe(0, 256, 1024, 1024, true));
+        assert!(boundary.observe(256, 256, 1024, 1024, true));
+        assert_eq!(boundary.unit, 256);
+        assert!(!boundary.observe(512, 15, 256, 1024, true));
+        assert_eq!((boundary.unit, boundary.candidate), (0, 0));
+    }
+
+    #[test]
+    fn requests_stop_at_the_boundary_and_at_the_head() {
+        let page = PageBoundary { unit: 256, ..Default::default() };
+        assert_eq!(page.request_end(240, 1024, 10_000), 255);
+        assert_eq!(page.request_end(256, 1024, 10_000), 511);
+        assert_eq!(page.request_end(256, 100, 10_000), 355);
+        assert_eq!(page.request_end(256, 1024, 300), 300);
+        assert_eq!(PageBoundary::default().request_end(240, 1024, 10_000), 1263);
+    }
 
     #[test]
     fn test_log_health_initial_state() {
@@ -837,6 +1184,18 @@ mod tests {
 
         health.record_failure(6); // 3rd failure = degraded (6/2 = 3)
         assert_eq!(health.status(), HealthStatus::Degraded);
+    }
+
+    #[test]
+    fn rate_limits_set_the_backoff_but_never_open_the_circuit() {
+        let health = LogHealth::new();
+        for _ in 0..20 {
+            health.record_rate_limit(250);
+        }
+        assert!(health.is_healthy());
+        assert_eq!(health.circuit_state(), CircuitState::Closed);
+        assert_eq!(health.get_backoff(), Duration::from_millis(250));
+        assert_eq!(health.total_errors(), 20);
     }
 
     #[test]

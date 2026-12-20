@@ -1,0 +1,7 @@
+{
+  "$schema": "https://docs.renovatebot.com/renovate-schema.json",
+  "description": [
+    "This repository is a GitHub fork of reloading01/certstream-server-rust, and Renovate skips forks unless the repository opts in. Everything else comes from the Merkleye org's inherited config."
+  ],
+  "forkProcessing": "enabled"
+}

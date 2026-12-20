@@ -1,5 +1,5 @@
 # syntax=docker/dockerfile:1.7
-FROM rust:1.95-alpine AS builder
+FROM rust:1.100.1-alpine AS builder
 ARG TARGETPLATFORM
 
 # build-base + make: tikv-jemalloc-sys compiles jemalloc from source.
@@ -18,7 +18,7 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry,sharing=locked \
     cargo build --release && \
     cp target/release/certstream-server-rust /usr/local/bin/certstream-server-rust
 
-FROM alpine:3.21
+FROM alpine:3.25
 
 ARG OCI_VERSION=0.0.0
 ARG OCI_REVISION=unknown

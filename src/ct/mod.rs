@@ -1,4 +1,6 @@
 pub mod catalog;
+pub mod merkle;
+pub mod names_tiles;
 mod log_list;
 mod normalize;
 mod parser;
@@ -10,24 +12,53 @@ pub use normalize::normalize_operator;
 pub use parser::*;
 
 use std::sync::Arc;
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicU64, Ordering};
 use tokio::sync::broadcast;
 use tokio_util::sync::CancellationToken;
 
 /// Per-operator rate limiter to avoid hitting CT log rate limits.
 ///
-/// Token bucket: refilled at `1 / min_interval` Hz, holding at most `burst`
-/// tokens. The long-run request rate is therefore identical to the old
-/// one-permit design (one request per `min_interval`), but up to `burst`
-/// requests may start back-to-back — which is what lets a watcher pipeline
-/// `fetch_concurrency` get-entries/tile fetches without violating operator
-/// politeness over any window longer than the burst itself.
+/// Token bucket: refilled at `1 / interval` Hz, holding at most `burst`
+/// tokens, so up to `burst` requests may start back-to-back, which is what
+/// lets a watcher pipeline `fetch_concurrency` get-entries/tile fetches.
+///
+/// The interval is not fixed. It starts at the configured floor, the fastest
+/// the operator is asked, and follows what the operator says: when a quarter
+/// of its answers are 429 it slows by a quarter, up to a ceiling, and a quiet
+/// stretch speeds it up again by a tenth at a time. An operator that serves
+/// heavy monitoring traffic is then read at full speed, and one that rate
+/// limits is slowed to what it tolerates without a number having to be
+/// guessed for every operator in advance.
 pub type OperatorRateLimiter = Arc<OperatorLimiter>;
+
+/// The slowest an operator is ever slowed to.
+const SLOWEST_INTERVAL: std::time::Duration = std::time::Duration::from_secs(1);
+/// Requests between judgements of how many were refused, and the share of
+/// refusals at which the interval is slowed.
+const JUDGE_EVERY: u32 = 20;
+const SLOW_DOWN_AT_PERCENT: u32 = 25;
+/// Answers older than this no longer count towards the next judgement.
+const JUDGE_WITHIN: std::time::Duration = std::time::Duration::from_secs(60);
+/// A burst of 429s from requests already in flight is one signal, not many.
+const BACKOFF_WINDOW: std::time::Duration = std::time::Duration::from_secs(1);
+/// How long without a 429 before the interval starts coming down, and how
+/// often it steps down after that.
+const RECOVERY_QUIET: std::time::Duration = std::time::Duration::from_secs(5);
+const RECOVERY_STEP: std::time::Duration = std::time::Duration::from_secs(1);
 
 pub struct OperatorLimiter {
     state: tokio::sync::Mutex<BucketState>,
-    min_interval: std::time::Duration,
+    /// Fastest and slowest interval, in microseconds. Equal for a fixed limiter.
+    floor_us: u64,
+    ceiling_us: u64,
+    /// Interval in force, between the two.
+    interval_us: AtomicU64,
     burst: f64,
+    /// Operator key for the interval gauge; empty for no gauge.
+    name: String,
+    /// get-entries and tile requests started for the operator.
+    requests: metrics::Counter,
+    adapt: parking_lot::Mutex<Adapt>,
 }
 
 struct BucketState {
@@ -35,8 +66,33 @@ struct BucketState {
     last_refill: tokio::time::Instant,
 }
 
+#[derive(Default)]
+struct Adapt {
+    requests: u32,
+    limited: u32,
+    window_start: Option<tokio::time::Instant>,
+    last_limited: Option<tokio::time::Instant>,
+    last_backoff: Option<tokio::time::Instant>,
+    last_step: Option<tokio::time::Instant>,
+}
+
 impl OperatorLimiter {
+    /// A limiter whose interval never changes.
+    #[cfg(test)]
     pub fn with_burst(min_interval: std::time::Duration, burst: u32) -> Self {
+        Self::build(String::new(), min_interval, min_interval, burst)
+    }
+
+    /// A limiter that starts at `floor` and slows down when the operator
+    /// answers 429.
+    pub fn adaptive(name: String, floor: std::time::Duration, burst: u32) -> Self {
+        let limiter = Self::build(name, floor, floor.max(SLOWEST_INTERVAL), burst);
+        limiter.publish(limiter.floor_us);
+        limiter
+    }
+
+    fn build(name: String, floor: std::time::Duration, ceiling: std::time::Duration, burst: u32) -> Self {
+        let floor_us = floor.as_micros() as u64;
         Self {
             // Seed with a full bucket so startup doesn't serialize the first
             // burst of requests (parity with the old "first tick is free").
@@ -44,35 +100,273 @@ impl OperatorLimiter {
                 tokens: burst.max(1) as f64,
                 last_refill: tokio::time::Instant::now(),
             }),
-            min_interval,
+            floor_us,
+            ceiling_us: ceiling.as_micros() as u64,
+            interval_us: AtomicU64::new(floor_us),
             burst: burst.max(1) as f64,
+            requests: if name.is_empty() {
+                metrics::Counter::noop()
+            } else {
+                metrics::counter!("certstream_operator_requests_total", "operator" => name.clone())
+            },
+            name,
+            adapt: parking_lot::Mutex::new(Adapt::default()),
         }
     }
 
     pub async fn tick(&self) {
-        if self.min_interval.is_zero() {
-            return;
-        }
         loop {
+            let interval_us = self.interval_us.load(Ordering::Relaxed);
+            if interval_us == 0 {
+                self.requests.increment(1);
+                return;
+            }
+            let interval = std::time::Duration::from_micros(interval_us);
             let wait = {
                 let mut s = self.state.lock().await;
                 let now = tokio::time::Instant::now();
-                let refill = now.duration_since(s.last_refill).as_secs_f64()
-                    / self.min_interval.as_secs_f64();
+                let refill = now.duration_since(s.last_refill).as_secs_f64() / interval.as_secs_f64();
                 s.tokens = (s.tokens + refill).min(self.burst);
                 s.last_refill = now;
                 if s.tokens >= 1.0 {
                     // Deduct and return without awaiting — a caller cancelled
                     // mid-`tick` can never leak a token.
                     s.tokens -= 1.0;
+                    self.requests.increment(1);
                     return;
                 }
-                self.min_interval.mul_f64(1.0 - s.tokens)
+                interval.mul_f64(1.0 - s.tokens)
             };
             // Sleep outside the lock so other operators'/watchers' callers
             // aren't serialized behind our wait, then re-check.
             tokio::time::sleep(wait).await;
         }
+    }
+
+    /// The operator answered 429: slow down.
+    pub fn on_rate_limited(&self) {
+        self.observe(true);
+    }
+
+    /// A request went through: speed up again once it has been quiet for a while.
+    pub fn on_success(&self) {
+        self.observe(false);
+        self.recover_at(tokio::time::Instant::now());
+    }
+
+    /// Operators answer a fraction of requests with 429 whatever the pace, so
+    /// one answer is not a reason to slow down. Every `JUDGE_EVERY` requests
+    /// the interval is slowed if `SLOW_DOWN_AT_PERCENT` or more of them were refused.
+    fn observe(&self, limited: bool) {
+        if self.floor_us == self.ceiling_us {
+            return;
+        }
+        let heavy = {
+            let now = tokio::time::Instant::now();
+            let mut adapt = self.adapt.lock();
+            if adapt.window_start.is_none_or(|t| now.duration_since(t) > JUDGE_WITHIN) {
+                adapt.window_start = Some(now);
+                adapt.requests = 0;
+                adapt.limited = 0;
+            }
+            adapt.requests += 1;
+            if limited {
+                adapt.limited += 1;
+                adapt.last_limited = Some(now);
+            }
+            if adapt.requests < JUDGE_EVERY {
+                return;
+            }
+            let heavy = adapt.limited * 100 >= adapt.requests * SLOW_DOWN_AT_PERCENT;
+            adapt.window_start = None;
+            heavy
+        };
+        if heavy {
+            self.back_off_at(tokio::time::Instant::now());
+        }
+    }
+
+    fn back_off_at(&self, now: tokio::time::Instant) {
+        if self.floor_us == self.ceiling_us {
+            return;
+        }
+        let mut adapt = self.adapt.lock();
+        let current = self.interval_us.load(Ordering::Relaxed);
+        let window = BACKOFF_WINDOW.max(std::time::Duration::from_micros(current));
+        if adapt.last_backoff.is_some_and(|t| now.duration_since(t) < window) {
+            return;
+        }
+        adapt.last_backoff = Some(now);
+        self.publish((current + current / 4).min(self.ceiling_us));
+    }
+
+    fn recover_at(&self, now: tokio::time::Instant) {
+        let current = self.interval_us.load(Ordering::Relaxed);
+        if current <= self.floor_us {
+            return;
+        }
+        let mut adapt = self.adapt.lock();
+        let quiet = [adapt.last_backoff, adapt.last_limited]
+            .into_iter()
+            .flatten()
+            .all(|t| now.duration_since(t) >= RECOVERY_QUIET);
+        let due = adapt.last_step.is_none_or(|t| now.duration_since(t) >= RECOVERY_STEP);
+        if quiet && due {
+            adapt.last_step = Some(now);
+            self.publish((current - current / 10).max(self.floor_us));
+        }
+    }
+
+    fn publish(&self, interval_us: u64) {
+        self.interval_us.store(interval_us, Ordering::Relaxed);
+        if !self.name.is_empty() {
+            metrics::gauge!("certstream_operator_request_interval_ms", "operator" => self.name.clone())
+                .set(interval_us as f64 / 1000.0);
+        }
+    }
+}
+
+/// Tells the operator's limiter what a request got back; a watcher without a
+/// limiter (a log configured by hand) has nothing to tell.
+pub(crate) fn note_rate_limited(limiter: &Option<OperatorRateLimiter>) {
+    if let Some(limiter) = limiter {
+        limiter.on_rate_limited();
+    }
+}
+
+pub(crate) fn note_success(limiter: &Option<OperatorRateLimiter>) {
+    if let Some(limiter) = limiter {
+        limiter.on_success();
+    }
+}
+
+/// How often a long drain stops to ask the log for its head again, so lag and
+/// the amount left to read are measured against the current tree size.
+pub(crate) const HEAD_REFRESH_EVERY: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// Wait before a caught-up watcher asks for the head again: the poll interval,
+/// doubled for each poll that found the head unmoved, up to `ceiling`.
+pub(crate) fn idle_poll_delay(
+    poll_interval: std::time::Duration,
+    unchanged_polls: u32,
+    ceiling: std::time::Duration,
+) -> std::time::Duration {
+    (poll_interval * (1 << unchanged_polls.min(10))).min(ceiling.max(poll_interval))
+}
+
+/// Idle polling of a static-CT checkpoint slows to this, and no further.
+pub(crate) const STATIC_CT_IDLE_CEILING: std::time::Duration = std::time::Duration::from_secs(15);
+
+#[cfg(test)]
+mod idle_poll_tests {
+    use super::idle_poll_delay;
+    use std::time::Duration;
+
+    fn delays(base: u64, ceiling: u64) -> Vec<u64> {
+        (0..7)
+            .map(|n| {
+                idle_poll_delay(Duration::from_millis(base), n, Duration::from_millis(ceiling))
+                    .as_millis() as u64
+            })
+            .collect()
+    }
+
+    #[test]
+    fn delay_doubles_per_unchanged_poll_up_to_the_ceiling() {
+        assert_eq!(delays(1000, 4000), [1000, 2000, 4000, 4000, 4000, 4000, 4000]);
+        assert_eq!(delays(1000, 15_000), [1000, 2000, 4000, 8000, 15_000, 15_000, 15_000]);
+    }
+
+    #[test]
+    fn a_poll_interval_above_the_ceiling_is_never_shortened() {
+        assert_eq!(delays(20_000, 15_000), [20_000; 7]);
+    }
+}
+
+/// Where to jump a watcher that is too far behind its log, if it is; 0 turns a
+/// limit off. `delay_secs` is the age of the newest entry read, if any, and a
+/// jump never moves backwards.
+pub(crate) fn catch_up_target(
+    max_entries: u64,
+    max_secs: u64,
+    current_index: u64,
+    tree_size: u64,
+    resume_at: u64,
+    delay_secs: Option<f64>,
+) -> Option<u64> {
+    let too_many = max_entries > 0 && tree_size.saturating_sub(current_index) > max_entries;
+    let too_old = max_secs > 0 && delay_secs.is_some_and(|d| d > max_secs as f64);
+    ((too_many || too_old) && resume_at > current_index).then_some(resume_at)
+}
+
+/// Delay to hold against `max_catchup_lag_secs`: the age of the newest entry
+/// read, capped by how long the watcher has been behind. A log that publishes
+/// its head late makes every entry old before it can be read.
+pub(crate) fn catch_up_delay(
+    now_secs: f64,
+    newest_read: Option<f64>,
+    behind_since: Option<f64>,
+) -> Option<f64> {
+    let entry_age = now_secs - newest_read?;
+    Some(entry_age.min(now_secs - behind_since?))
+}
+
+/// Report entries a watcher skipped to get back to the head of its log.
+pub(crate) fn note_skipped(log_name: &str, source_id: &str, from: u64, to: u64) {
+    tracing::warn!(
+        log = %log_name,
+        from,
+        to,
+        skipped = to - from,
+        "too far behind the log head; skipping ahead"
+    );
+    metrics::counter!(
+        "certstream_ct_log_skipped_entries_total",
+        "log" => log_name.to_string(),
+        "source_id" => source_id.to_string()
+    )
+    .increment(to - from);
+}
+
+#[cfg(test)]
+mod catch_up_tests {
+    use super::catch_up_target;
+
+    #[test]
+    fn off_by_default() {
+        assert_eq!(catch_up_target(0, 0, 0, 10_000_000, 9_999_000, Some(86_400.0)), None);
+    }
+
+    #[test]
+    fn too_many_entries_behind_jumps_to_the_resume_point() {
+        assert_eq!(catch_up_target(100_000, 0, 1_000, 500_000, 499_000, None), Some(499_000));
+        assert_eq!(catch_up_target(100_000, 0, 400_000, 500_000, 499_000, None), None);
+        assert_eq!(catch_up_target(100_000, 0, 400_000, 500_001, 499_001, None), Some(499_001));
+    }
+
+    #[test]
+    fn too_old_jumps_only_once_an_entry_has_been_read() {
+        assert_eq!(catch_up_target(0, 900, 1_000, 500_000, 499_000, Some(901.0)), Some(499_000));
+        assert_eq!(catch_up_target(0, 900, 1_000, 500_000, 499_000, Some(900.0)), None);
+        assert_eq!(catch_up_target(0, 900, 1_000, 500_000, 499_000, None), None);
+    }
+
+    #[test]
+    fn a_late_head_does_not_age_the_entries_behind_it() {
+        use super::catch_up_delay;
+        // Newest entry read is 3,000 s old, but the watcher fell behind 120 s ago.
+        assert_eq!(catch_up_delay(10_000.0, Some(7_000.0), Some(9_880.0)), Some(120.0));
+        // Never caught up: the entry age is the smaller of the two.
+        assert_eq!(catch_up_delay(10_000.0, Some(9_500.0), Some(100.0)), Some(500.0));
+        assert_eq!(catch_up_delay(10_000.0, None, Some(100.0)), None);
+        assert_eq!(catch_up_delay(10_000.0, Some(9_500.0), None), None);
+    }
+
+    #[test]
+    fn a_jump_never_moves_backwards() {
+        // Old only because the head is: 300 entries to read, nothing to skip.
+        assert_eq!(catch_up_target(0, 900, 499_700, 500_000, 499_000, Some(5_000.0)), None);
+        assert_eq!(catch_up_target(10_000, 0, 495_000, 500_000, 499_000, None), None);
     }
 }
 
@@ -111,16 +405,21 @@ pub struct WatcherContext {
     pub dedup: Arc<DedupFilter>,
     pub rate_limiter: Option<OperatorRateLimiter>,
     pub streams: Arc<StreamConfig>,
-    /// Single issuer-DER cache shared across ALL static-CT watchers. Pre-1.5.0
-    /// each watcher had its own 10K-entry cache, so 55 static-CT logs meant
-    /// up to 550K cached issuer DERs (each multi-KB). Sharing collapses the
-    /// effective footprint to one cache and lets distinct logs amortise
-    /// fetches for common roots (Let's Encrypt R10, ISRG X1, …).
+    /// Server-side subscription filters. The watcher only consults
+    /// [`FilterHub::active`], to decide whether the broadcast payload has to
+    /// carry the parsed leaf for matching.
+    pub filters: Arc<crate::filter::FilterHub>,
+    /// Durable output. `None` unless `nats.enabled`.
+    pub nats: Option<crate::nats::NatsSink>,
+    /// One issuer-DER cache for every static-CT watcher. A cache per watcher
+    /// would hold the same multi-KB issuer DERs once per log; sharing it also
+    /// lets distinct logs amortise fetches for the roots they have in common
+    /// (Let's Encrypt R10, ISRG X1, …).
     pub issuer_cache: Arc<IssuerCache>,
 }
 
-/// Issue #2: Build a CachedCert sharing the Arc<LeafCert> and Arc<Source> —
-/// zero field clones, zero per-cert String allocations.
+/// Builds the cache entry from the `Arc`s the message already holds, so it
+/// shares the leaf and source rather than copying their fields.
 pub fn build_cached_cert(
     leaf: Arc<LeafCert>,
     seen: f64,
@@ -136,20 +435,104 @@ pub fn build_cached_cert(
 }
 
 /// Serialize and broadcast a certificate message to all subscribers.
-/// Issue #3: `messages_counter` is pre-registered outside the hot loop — no label allocation.
+/// `messages_counter` is registered by the caller, outside the hot loop, so
+/// this does not allocate its labels per certificate.
 ///
 /// Idle-server optimisation: skip the (up to) three-format JSON serialisation
 /// entirely when no WebSocket/SSE subscriber is listening. The cache push and
 /// stats updates still run so REST clients of `/api/cert/{hash}` keep working.
-pub fn broadcast_cert(
-    msg: CertificateMessage,
+/// How far behind wall-clock the newest entry a watcher just ingested is.
+///
+/// `certstream_ct_log_lag_entries` answers "how many records behind the head
+/// am I"; this answers "how old is what I just delivered". A watcher sitting a
+/// constant 200 entries behind a busy log and one sitting 200 entries behind an
+/// idle log are indistinguishable in entry count and nothing alike here, and
+/// only the second number tells a consumer how current its view of the CT
+/// ecosystem is.
+///
+/// Called once per ingested batch, not once per certificate: the value is the
+/// newest entry in the batch, which is the freshest thing the watcher has.
+pub fn record_ingest_delay(log_name: &str, newest_submission_secs: f64, now_secs: f64) {
+    // 0.0 is "no usable timestamp" (a leaf we could not date); a submission
+    // slightly ahead of our clock is skew, not negative delay.
+    if newest_submission_secs <= 0.0 {
+        return;
+    }
+    metrics::gauge!("certstream_ct_log_ingest_delay_seconds", "log" => log_name.to_string())
+        .set((now_secs - newest_submission_secs).max(0.0));
+}
+
+/// Publish an entry read from a names tile.
+///
+/// Separate from [`broadcast_cert`] because there is no certificate: no
+/// hashes for the cache or for cross-log dedup, and nothing to build the
+/// full, lite or v2 payloads from. The message type says so — a consumer must
+/// never have to guess whether the names it received were checked against a
+/// signed tree.
+pub fn broadcast_names(
+    entry: &crate::ct::names_tiles::NamesEntry,
     tx: &broadcast::Sender<Arc<PreSerializedMessage>>,
-    cache: &CertificateCache,
-    cached: CachedCert,
     stats: &ServerStats,
     messages_counter: &metrics::Counter,
-    streams: &StreamConfig,
 ) {
+    stats.certificates_processed.fetch_add(1, Ordering::Relaxed);
+    if tx.receiver_count() == 0 {
+        return;
+    }
+
+    #[derive(serde::Serialize)]
+    struct UnauthenticatedNames<'a> {
+        message_type: &'a str,
+        data: &'a crate::models::DomainList,
+    }
+
+    let Some(payload) = crate::models::serialize_utf8(
+        &UnauthenticatedNames {
+            message_type: "dns_entries_unauthenticated",
+            data: &entry.domains,
+        },
+        512,
+    ) else {
+        return;
+    };
+
+    let size = payload.len();
+    let _ = tx.send(Arc::new(PreSerializedMessage {
+        full: tokio_tungstenite::tungstenite::Utf8Bytes::from_static(""),
+        lite: tokio_tungstenite::tungstenite::Utf8Bytes::from_static(""),
+        domains_only: payload,
+        v2: tokio_tungstenite::tungstenite::Utf8Bytes::from_static(""),
+        leaf: None,
+    }));
+    stats.messages_sent.fetch_add(1, Ordering::Relaxed);
+    stats.bytes_serialized.fetch_add(size as u64, Ordering::Relaxed);
+    metrics::counter!("certstream_bytes_serialized_total").increment(size as u64);
+    messages_counter.increment(1);
+}
+
+/// Everything a broadcast needs beyond the message itself. Resolved once per
+/// batch rather than threaded through as six separate arguments.
+pub struct BroadcastTargets<'a> {
+    pub tx: &'a broadcast::Sender<Arc<PreSerializedMessage>>,
+    pub cache: &'a CertificateCache,
+    pub stats: &'a ServerStats,
+    pub messages_counter: &'a metrics::Counter,
+    pub streams: &'a StreamConfig,
+    /// Whether a server-side filter exists and so the payload must keep the
+    /// parsed leaf for matching.
+    pub retain_leaf: bool,
+}
+
+pub fn broadcast_cert(msg: CertificateMessage, cached: CachedCert, to: &BroadcastTargets<'_>) {
+    let BroadcastTargets {
+        tx,
+        cache,
+        stats,
+        messages_counter,
+        streams,
+        retain_leaf,
+    } = *to;
+
     cache.push(cached);
 
     // No live subscribers? Skip the serialise round-trip — it can be ~1-3 KB
@@ -159,7 +542,7 @@ pub fn broadcast_cert(
         return;
     }
 
-    if let Some(serialized) = msg.pre_serialize(streams) {
+    if let Some(serialized) = msg.pre_serialize(streams, retain_leaf) {
         // This is what serialization produced, not what went out on the wire.
         // A single domains-only subscriber still pays for `full` and `lite`
         // being serialized when those formats are enabled, and the gap between
@@ -210,6 +593,7 @@ mod broadcast_tests {
         CertificateMessage {
             message_type: Cow::Borrowed("certificate_update"),
             data: CertificateData {
+                verification: Default::default(),
                 update_type: Cow::Borrowed("X509LogEntry"),
                 leaf_cert: make_leaf(),
                 chain: None,
@@ -218,6 +602,9 @@ mod broadcast_tests {
                 seen: 0.0,
                 submission_timestamp: 0.0,
                 source: Arc::new(Source {
+                    log_id: None,
+                    operator: Arc::from("Test"),
+                    log_type: "rfc6962",
                     name: Arc::from("t"),
                     url: Arc::from("u"),
                 }),
@@ -227,6 +614,9 @@ mod broadcast_tests {
 
     fn dummy_cached() -> CachedCert {
         let source = Arc::new(Source {
+            log_id: None,
+            operator: Arc::from("Test"),
+            log_type: "rfc6962",
             name: Arc::from("t"),
             url: Arc::from("u"),
         });
@@ -234,7 +624,7 @@ mod broadcast_tests {
     }
 
     /// Regression for #13: with **no** subscribers, broadcast_cert must skip
-    /// serialisation entirely. Pre-1.5.0 the `_rx` placeholder in main pinned
+    /// serialisation entirely. A long-lived placeholder receiver would pin
     /// receiver_count at 1, so this guard never fired and idle servers
     /// burned CPU on serialise. The fix removed the placeholder.
     #[test]
@@ -258,12 +648,15 @@ mod broadcast_tests {
 
         broadcast_cert(
             dummy_msg(),
-            &tx,
-            &cache,
             dummy_cached(),
-            &stats,
-            &counter,
-            &streams,
+            &BroadcastTargets {
+                tx: &tx,
+                cache: &cache,
+                stats: &stats,
+                messages_counter: &counter,
+                streams: &streams,
+                retain_leaf: false,
+            },
         );
 
         // certificates_processed still increments (REST cache stays warm).
@@ -294,12 +687,15 @@ mod broadcast_tests {
         let before = stats.messages_sent.load(Ordering::Relaxed);
         broadcast_cert(
             dummy_msg(),
-            &tx,
-            &cache,
             dummy_cached(),
-            &stats,
-            &counter,
-            &streams,
+            &BroadcastTargets {
+                tx: &tx,
+                cache: &cache,
+                stats: &stats,
+                messages_counter: &counter,
+                streams: &streams,
+                retain_leaf: false,
+            },
         );
         assert_eq!(
             stats.messages_sent.load(Ordering::Relaxed) - before,
@@ -310,6 +706,94 @@ mod broadcast_tests {
         // And drain so we don't deadlock the channel.
         let _ = _rx;
         let _wall_time = Instant::now();
+    }
+
+    fn adaptive(floor_ms: u64) -> OperatorLimiter {
+        OperatorLimiter::adaptive(String::new(), std::time::Duration::from_millis(floor_ms), 1)
+    }
+
+    fn interval_ms(l: &OperatorLimiter) -> u64 {
+        l.interval_us.load(Ordering::Relaxed) / 1000
+    }
+
+    #[test]
+    fn a_429_slows_the_interval_by_a_quarter_once_per_window() {
+        let l = adaptive(100);
+        let t0 = tokio::time::Instant::now();
+        assert_eq!(interval_ms(&l), 100);
+
+        l.back_off_at(t0);
+        assert_eq!(interval_ms(&l), 125);
+        // Requests already in flight answer 429 too: one signal, not three.
+        l.back_off_at(t0 + std::time::Duration::from_millis(200));
+        l.back_off_at(t0 + std::time::Duration::from_millis(900));
+        assert_eq!(interval_ms(&l), 125);
+
+        l.back_off_at(t0 + std::time::Duration::from_secs(2));
+        assert_eq!(interval_ms(&l), 156);
+    }
+
+    #[test]
+    fn the_interval_stops_at_the_ceiling() {
+        let l = adaptive(500);
+        let mut t = tokio::time::Instant::now();
+        for _ in 0..10 {
+            l.back_off_at(t);
+            t += std::time::Duration::from_secs(10);
+        }
+        assert_eq!(l.interval_us.load(Ordering::Relaxed), SLOWEST_INTERVAL.as_micros() as u64);
+    }
+
+    #[test]
+    fn the_interval_comes_back_down_after_a_quiet_stretch_and_stops_at_the_floor() {
+        let l = adaptive(100);
+        let t0 = tokio::time::Instant::now();
+        l.back_off_at(t0);
+        l.back_off_at(t0 + std::time::Duration::from_secs(2));
+        l.back_off_at(t0 + std::time::Duration::from_secs(4));
+        assert_eq!(interval_ms(&l), 195);
+
+        // Not quiet long enough yet.
+        l.recover_at(t0 + std::time::Duration::from_secs(6));
+        assert_eq!(interval_ms(&l), 195);
+
+        // Quiet: a tenth faster each step, no more often than every step.
+        let mut t = t0 + std::time::Duration::from_secs(10);
+        l.recover_at(t);
+        assert_eq!(interval_ms(&l), 175);
+        l.recover_at(t + std::time::Duration::from_millis(500));
+        assert_eq!(interval_ms(&l), 175, "a step is not repeated inside RECOVERY_STEP");
+
+        for _ in 0..80 {
+            t += RECOVERY_STEP;
+            l.recover_at(t);
+        }
+        assert_eq!(interval_ms(&l), 100, "recovery must stop at the floor");
+    }
+
+    #[test]
+    fn an_occasional_429_does_not_slow_the_interval_but_a_run_of_them_does() {
+        let l = adaptive(100);
+        for _ in 0..5 {
+            for _ in 0..JUDGE_EVERY - 2 {
+                l.observe(false);
+            }
+            l.observe(true);
+            l.observe(false);
+        }
+        assert_eq!(interval_ms(&l), 100, "1 in 20 refused is normal");
+
+        for _ in 0..JUDGE_EVERY {
+            l.observe(true);
+        }
+        assert_eq!(interval_ms(&l), 125);
+    }
+
+    #[test]
+    fn a_fixed_limiter_never_adapts() {
+        let l = OperatorLimiter::with_burst(std::time::Duration::from_millis(200), 1);
+        l.back_off_at(tokio::time::Instant::now());
+        assert_eq!(interval_ms(&l), 200);
     }
 
     /// Burst semantics: a bucket of N allows N immediate ticks, then the
