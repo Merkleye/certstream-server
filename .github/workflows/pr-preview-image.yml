@@ -180,14 +180,35 @@ jobs:
               return tags.some(isPreviewTag) && !tags.every(isPreviewTag);
             });
 
+            // GHCR refuses to delete a public version past 5000 downloads
+            // (HTTP 400). merkleye's CI pulls previews often enough to cross
+            // that, and a version GitHub will not let us delete is not this
+            // PR's fault — record it and move on rather than failing close.
+            const undeletable = [];
+            const deleted = [];
             for (const version of previewOnlyVersions) {
-              await github.request(deleteRoute, {
-                ...routeParams,
-                package_version_id: version.id,
-              });
+              try {
+                await github.request(deleteRoute, {
+                  ...routeParams,
+                  package_version_id: version.id,
+                });
+                deleted.push(version);
+              } catch (error) {
+                if (/more than 5000 downloads cannot be deleted/i.test(error.message ?? '')) {
+                  undeletable.push(version);
+                  continue;
+                }
+                throw error;
+              }
+            }
+            if (undeletable.length > 0) {
+              core.warning(
+                `GHCR would not delete ${undeletable.length} public preview version(s) with more than 5000 downloads: ` +
+                  undeletable.map((v) => (v.metadata?.container?.tags ?? []).join(', ') || v.name).join('; '),
+              );
             }
 
-            const deletedTags = previewOnlyVersions.map((version) => {
+            const deletedTags = deleted.map((version) => {
               const tags = version.metadata?.container?.tags ?? [];
               return tags.length > 0 ? tags.join(', ') : `(untagged preview digest ${version.name})`;
             });
