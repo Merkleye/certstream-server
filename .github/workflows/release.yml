@@ -20,13 +20,16 @@ jobs:
       packages: write # image push
     uses: Merkleye/github-templates/.github/workflows/semantic-release.yml@main
     with:
-      # A release-mode Rust build of ~300 crates, twice (amd64 + arm64), is
-      # the slowest image in the org: a bigger runner than merkleye's, the
-      # Blacksmith builder it uses, and room past the template's 30-minute
-      # default.
-      runs-on: blacksmith-4vcpu-ubuntu-2404
+      # A release-mode Rust build of ~300 crates is the slowest image in the
+      # org, and under QEMU its arm64 half ran past an hour. Each platform
+      # builds natively on its own runner instead; the release job only
+      # assembles the two digests under the release tags.
+      runs-on: blacksmith-2vcpu-ubuntu-2404
+      container-runners: >-
+        {"linux/amd64":"blacksmith-4vcpu-ubuntu-2404",
+         "linux/arm64":"blacksmith-4vcpu-ubuntu-2404-arm"}
       container-builder: blacksmith
-      timeout-minutes: 90
+      timeout-minutes: 45
       # @semantic-release/git pushes CHANGELOG.md to a protected main, which
       # the default GITHUB_TOKEN cannot do.
       app-token: true
