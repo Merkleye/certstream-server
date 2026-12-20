@@ -1,3 +1,19 @@
+## [1.0.1](https://github.com/Merkleye/certstream-server/compare/v1.0.0...v1.0.1) (2026-12-20)
+
+### Bug Fixes
+
+* **release:** drop the SBOM asset label that aborted publish ([#6](https://github.com/Merkleye/certstream-server/issues/6)) ([6100b32](https://github.com/Merkleye/certstream-server/commit/6100b32a901127cc4ef07a0893714513d250fc25))
+
+
+
+## Container Image
+
+- `docker pull ghcr.io/merkleye/certstream-server:v1.0.1` — this exact release
+- `docker pull ghcr.io/merkleye/certstream-server:v1` — newest 1.x
+- `docker pull ghcr.io/merkleye/certstream-server:latest` — newest release
+
+[Package page](https://github.com/merkleye/certstream-server/pkgs/container/certstream-server)
+
 ## 1.0.0 (2026-12-20)
 
 ### Features
