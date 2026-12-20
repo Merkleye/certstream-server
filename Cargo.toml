@@ -1,6 +1,6 @@
 [package]
 name = "certstream-server-rust"
-version = "1.5.6"
+version = "1.7.7"
 edition = "2024"
 repository = "https://github.com/reloading01/certstream-server-rust"
 homepage = "https://certstream.dev"
@@ -11,7 +11,7 @@ description = "High-performance Certificate Transparency log streaming server"
 keywords = ["certificate", "transparency", "certstream", "websocket", "tls"]
 categories = ["command-line-utilities", "network-programming"]
 # The published crate is the server, not the site or the dashboards.
-exclude = ["docs/", "grafana/", "soak/", "packaging/", "*.png", "certstream_state.json"]
+exclude = ["grafana/", "soak/", "packaging/", "*.png", "certstream_state.json"]
 
 [features]
 default = ["simd"]
@@ -29,7 +29,7 @@ simd = ["simd-json"]
 #
 #   * Number precision: round-trip for normal f64 values is byte-identical
 #     to serde_json. Denormals and very-large integers above 2^53 may
-#     stringify slightly differently — irrelevant for our payload.
+#     stringify slightly differently, irrelevant for our payload.
 #
 #   * Unicode escaping: serde_json escapes some non-ASCII control bytes
 #     that sonic-rs leaves raw. Both are valid JSON per RFC 8259, but
@@ -43,8 +43,8 @@ simd = ["simd-json"]
 sonic = ["dep:sonic-rs"]
 
 [dependencies]
-tokio = { version = "1.52", features = ["rt-multi-thread", "net", "sync", "time", "io-util", "macros", "fs", "signal"] }
-axum = { version = "0.8", features = ["ws"] }
+tokio = { version = "1.52", features = ["rt-multi-thread", "net", "sync", "time", "io-util", "io-std", "macros", "fs", "signal"] }
+axum = "0.8"
 axum-server = { version = "0.8", features = ["tls-rustls"] }
 tower = { version = "0.5", features = ["util"] }
 tower-http = { version = "0.6", features = ["cors"] }
@@ -60,6 +60,11 @@ chrono = { version = "0.4", features = ["serde"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 futures-util = "0.3"
+# WebSocket upgrades are done by hand rather than through axum::extract::ws,
+# which cannot send the RSV1-flagged frames permessage-deflate needs.
+tokio-tungstenite = { version = "0.28", default-features = false, features = ["handshake"] }
+hyper = "1"
+hyper-util = { version = "0.1", features = ["tokio"] }
 metrics = "0.24"
 metrics-exporter-prometheus = "0.18"
 thiserror = "2"
@@ -85,8 +90,12 @@ rsa = { version = "0.9.10", features = ["sha2", "pem"] }
 rustls = "0.23"
 rustls-native-certs = "0.8"
 static_ct_api = "0.2"
+# Merkle inclusion / consistency verification against a log's hash tiles.
+# Already in the tree via static_ct_api; named here because we use it directly.
+tlog_tiles = "0.2"
 signed_note = "0.2"
 p256 = { version = "0.13", features = ["pkcs8", "ecdsa"] }
+async-nats = "0.50"
 
 # jemalloc as global allocator: the ingest workload churns multi-MB transient
 # buffers across ~100 tasks; system allocators retain the freed pages in
@@ -99,10 +108,12 @@ tikv-jemalloc-ctl = { version = "0.6", features = ["use_std", "stats"] }
 
 [dev-dependencies]
 rcgen = "0.14"
-# WebSocket client for in-process tests of handle_socket/handle_*_stream:
-# a real client is the only way to obtain a WebSocketUpgrade extractor
-# (it's tied to the actual HTTP upgrade handshake, not a plain data type).
-tokio-tungstenite = "0.24"
+# The filter tests build a LeafCert by hand; `all_domains` is a SmallVec.
+smallvec = "1.15"
+# WebSocket client for the in-process handle_socket/handle_*_stream tests: a
+# real client drives the actual HTTP upgrade. Same version as the server-side
+# dependency above, with the client half (default features) turned on.
+tokio-tungstenite = "0.28"
 
 # cargo-deb: `cargo deb` produces a package that installs the binary, the
 # systemd unit and the example config. The unit uses DynamicUser, so there is

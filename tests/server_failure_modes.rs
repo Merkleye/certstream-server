@@ -151,3 +151,171 @@ fn garbage_config_no_panic() {
         "bad YAML must not panic. stderr:\n{stderr}"
     );
 }
+
+/// `ct_log.state_recovery: fail` must refuse to start on a state file it
+/// cannot parse, rather than silently re-reading every log from the head.
+#[test]
+fn corrupt_state_file_exits_under_fail_recovery() {
+    let Some(bin) = skip_if_no_binary() else { return };
+
+    let state = std::env::temp_dir().join(format!(
+        "certstream-bad-state-{}.json",
+        std::process::id()
+    ));
+    std::fs::write(&state, "{ this is not json").unwrap();
+
+    // A real port: state recovery runs after config validation, and port 0
+    // fails validation first.
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    drop(listener);
+
+    let out = Command::new(&bin)
+        .env("CERTSTREAM_HOST", "127.0.0.1")
+        .env("CERTSTREAM_PORT", port.to_string())
+        .env("CERTSTREAM_LOG_LEVEL", "error")
+        .env("CERTSTREAM_CONFIG", "/nonexistent")
+        .env("CERTSTREAM_CT_LOG_STATE_FILE", state.to_str().unwrap())
+        .env("CERTSTREAM_CT_LOG_STATE_RECOVERY", "fail")
+        .arg("--dry-run")
+        .output()
+        .expect("spawn");
+
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    let _ = std::fs::remove_file(&state);
+
+    assert!(
+        !stderr.contains("panicked at"),
+        "state recovery failure must not panic. stderr:\n{stderr}"
+    );
+    assert!(!out.status.success(), "fail recovery must exit non-zero");
+    assert!(
+        stderr.contains("State recovery failed"),
+        "expected the state recovery message, got:\n{stderr}"
+    );
+}
+
+/// The default policy is unchanged: the same corrupt file is a warning, and
+/// the server boots.
+#[test]
+fn corrupt_state_file_boots_under_fresh_recovery() {
+    let Some(bin) = skip_if_no_binary() else { return };
+
+    let state = std::env::temp_dir().join(format!(
+        "certstream-bad-state-fresh-{}.json",
+        std::process::id()
+    ));
+    std::fs::write(&state, "{ this is not json").unwrap();
+
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    drop(listener);
+
+    let mut child = Command::new(&bin)
+        .env("CERTSTREAM_HOST", "127.0.0.1")
+        .env("CERTSTREAM_PORT", port.to_string())
+        .env("CERTSTREAM_LOG_LEVEL", "error")
+        .env("CERTSTREAM_CONFIG", "/nonexistent")
+        .env("CERTSTREAM_CT_LOG_STATE_FILE", state.to_str().unwrap())
+        .arg("--dry-run")
+        .stderr(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::null())
+        .spawn()
+        .expect("spawn");
+
+    std::thread::sleep(Duration::from_secs(2));
+    let still_running = child.try_wait().expect("try_wait").is_none();
+    let _ = child.kill();
+    let out = child.wait_with_output().unwrap();
+    let _ = std::fs::remove_file(&state);
+
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        !stderr.contains("panicked at"),
+        "default recovery must not panic. stderr:\n{stderr}"
+    );
+    assert!(
+        still_running,
+        "default recovery must boot through a corrupt state file. stderr:\n{stderr}"
+    );
+}
+
+/// v1.6.0 compiled a second rustls crypto provider into the binary (ring, by way
+/// of the NATS client), and from then on enabling TLS panicked at startup:
+/// rustls will not pick a default when it finds two. Every other test here
+/// uses plain HTTP, which never touched a provider.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn tls_server_starts_and_completes_a_handshake() {
+    let Some(bin) = skip_if_no_binary() else { return };
+    // The client side needs a provider too, for the same reason.
+    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+
+    let ca_key = rcgen::KeyPair::generate().unwrap();
+    let mut ca_params = rcgen::CertificateParams::new(vec![]).unwrap();
+    ca_params.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
+    ca_params
+        .distinguished_name
+        .push(rcgen::DnType::CommonName, "test ca");
+    let ca = ca_params.self_signed(&ca_key).unwrap();
+    let leaf_key = rcgen::KeyPair::generate().unwrap();
+    let leaf = rcgen::CertificateParams::new(vec!["localhost".to_string()])
+        .unwrap()
+        .signed_by(&leaf_key, &rcgen::Issuer::new(ca_params, ca_key))
+        .unwrap();
+
+    let dir = std::env::temp_dir().join(format!("certstream-tls-boot-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let cert = dir.join("cert.pem");
+    let key = dir.join("key.pem");
+    std::fs::write(&cert, leaf.pem()).unwrap();
+    std::fs::write(&key, leaf_key.serialize_pem()).unwrap();
+
+    let port = std::net::TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port();
+    let mut child = Command::new(&bin)
+        .env("CERTSTREAM_HOST", "127.0.0.1")
+        .env("CERTSTREAM_PORT", port.to_string())
+        .env("CERTSTREAM_TLS_CERT", &cert)
+        .env("CERTSTREAM_TLS_KEY", &key)
+        .env("CERTSTREAM_CT_LOG_STATE_FILE", dir.join("state.json"))
+        .env("CERTSTREAM_LOG_LEVEL", "error")
+        .env("CERTSTREAM_CONFIG", "/nonexistent")
+        .stderr(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::null())
+        .spawn()
+        .expect("spawn");
+
+    let client = reqwest::Client::builder()
+        .add_root_certificate(reqwest::Certificate::from_pem(ca.pem().as_bytes()).unwrap())
+        .resolve("localhost", std::net::SocketAddr::from(([127, 0, 0, 1], port)))
+        .timeout(Duration::from_secs(2))
+        .build()
+        .unwrap();
+
+    let start = std::time::Instant::now();
+    let mut served = false;
+    while start.elapsed() < Duration::from_secs(40) {
+        if let Some(status) = child.try_wait().expect("try_wait") {
+            let mut stderr = String::new();
+            if let Some(mut s) = child.stderr.take() {
+                use std::io::Read;
+                let _ = s.read_to_string(&mut stderr);
+            }
+            panic!("the server exited ({status}) instead of serving TLS. stderr:\n{stderr}");
+        }
+        if let Ok(resp) = client.get(format!("https://localhost:{port}/health")).send().await
+            && resp.status().is_success()
+        {
+            served = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(250)).await;
+    }
+    let _ = child.kill();
+    let _ = child.wait();
+    let _ = std::fs::remove_dir_all(&dir);
+    assert!(served, "no TLS handshake succeeded within 40 s");
+}

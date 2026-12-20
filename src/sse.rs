@@ -1,32 +1,32 @@
 use axum::{
     extract::{ConnectInfo, Query, State},
-    http::StatusCode,
+    http::{HeaderMap, StatusCode},
     response::{
         sse::{Event, KeepAlive, Sse},
         IntoResponse,
     },
 };
-use futures_util::StreamExt;
 use serde::Deserialize;
 use std::net::{IpAddr, SocketAddr};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
-use std::time::Duration;
-use tokio_stream::wrappers::BroadcastStream;
-use tracing::info;
+use std::time::{Duration, Instant};
+use tokio_stream::wrappers::{errors::BroadcastStreamRecvError, BroadcastStream};
+use tokio_util::sync::WaitForCancellationFutureOwned;
+use tracing::{debug, info};
 
-use crate::middleware::ConnectionLimiter;
+use crate::lag_policy::LagWindow;
+use crate::middleware::{AccountLimit, ConnectionGuard};
 use crate::models::PreSerializedMessage;
 
 static SSE_CONNECTION_COUNT: AtomicU64 = AtomicU64::new(0);
 
-/// Issue #13: Copy enum — no heap allocation, no clone per message.
-/// Previously `stream_type: String` was cloned into the closure on every received message.
 #[derive(Clone, Copy)]
 enum SseStreamType {
     Full,
     Lite,
     DomainsOnly,
+    V2,
 }
 
 impl SseStreamType {
@@ -34,6 +34,7 @@ impl SseStreamType {
         match s {
             "full" => Self::Full,
             "domains" | "domains-only" => Self::DomainsOnly,
+            "v2" => Self::V2,
             _ => Self::Lite,
         }
     }
@@ -43,18 +44,22 @@ impl SseStreamType {
 pub struct SseQueryParams {
     #[serde(default)]
     pub stream: Option<String>,
+    #[serde(flatten)]
+    pub filter: crate::websocket::FilterParams,
 }
 
 pub async fn handle_sse_stream(
     Query(params): Query<SseQueryParams>,
     State(state): State<Arc<crate::websocket::AppState>>,
     ConnectInfo(addr): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
 ) -> impl IntoResponse {
     let ip = addr.ip();
 
-    if !state.limiter.try_acquire(ip) {
-        return (StatusCode::TOO_MANY_REQUESTS, "Connection limit exceeded").into_response();
-    }
+    let slot = match state.limiter.acquire(ip, AccountLimit::from_headers(&headers)) {
+        Ok(slot) => slot,
+        Err(rejection) => return rejection.into_response(),
+    };
 
     let stream_type = SseStreamType::from_str(params.stream.as_deref().unwrap_or("lite"));
 
@@ -62,13 +67,16 @@ pub async fn handle_sse_stream(
         SseStreamType::Full => state.streams.full,
         SseStreamType::Lite => state.streams.lite,
         SseStreamType::DomainsOnly => state.streams.domains_only,
+        SseStreamType::V2 => state.streams.v2,
     };
     if !stream_enabled {
-        state.limiter.release(ip);
         return (StatusCode::NOT_FOUND, "Stream type not available").into_response();
     }
 
-    let rx = state.tx.subscribe();
+    let (rx, filtered) = match state.subscribe_filtered(&params.filter) {
+        Ok(sub) => sub.into_receiver(),
+        Err(e) => return (StatusCode::BAD_REQUEST, e.to_string()).into_response(),
+    };
 
     SSE_CONNECTION_COUNT.fetch_add(1, Ordering::Relaxed);
     update_sse_metrics();
@@ -80,65 +88,66 @@ pub async fn handle_sse_stream(
         "SSE client connected"
     );
 
-    // Outbound bytes for this connection, accumulated here and pushed to the
-    // shared counter in batches by the wrapper. Per-message writes to the
-    // global counter would put every subscriber on the same cache line.
-    let pending_bytes = Arc::new(AtomicU64::new(0));
-    let counter = Arc::clone(&pending_bytes);
-
-    let stream = BroadcastStream::new(rx).filter_map(move |result| {
-        // stream_type is Copy — captured by value, zero allocation per message.
-        std::future::ready(match result {
-            Ok(msg) => process_message(msg, stream_type, &counter),
-            Err(_) => None,
-        })
-    });
-
     let stream = SseStreamWrapper {
-        inner: Box::pin(stream),
-        limiter: state.limiter.clone(),
+        inner: BroadcastStream::new(rx),
+        filtered,
+        stream_type,
         client_ip: ip,
         stats: state.stats.clone(),
-        pending_bytes,
+        pending_bytes: 0,
+        lag: LagWindow::new(Instant::now()),
+        closing: false,
+        shutdown: Box::pin(state.shutdown.clone().cancelled_owned()),
+        _slot: slot,
     };
 
-    Sse::new(stream).keep_alive(
-        KeepAlive::new()
-            .interval(Duration::from_secs(15))
-            .text("heartbeat"),
-    ).into_response()
+    Sse::new(stream)
+        .keep_alive(
+            KeepAlive::new()
+                .interval(Duration::from_secs(15))
+                .text("heartbeat"),
+        )
+        .into_response()
 }
 
-fn process_message(
-    msg: Arc<PreSerializedMessage>,
+/// Told to a consumer that just lost messages, so a gap in the stream is a
+/// visible event rather than a silent renumbering.
+///
+/// Sent as a *named* event: `EventSource.onmessage` only fires for the
+/// default (unnamed) event type, so a client that parses every payload as a
+/// certificate is unaffected, while one that cares registers
+/// `addEventListener("gap", …)`.
+fn gap_event(dropped: u64, disconnecting: bool) -> Event {
+    Event::default().event("gap").data(format!(
+        r#"{{"message_type":"gap","dropped":{dropped},"disconnecting":{disconnecting}}}"#
+    ))
+}
+
+struct SseStreamWrapper {
+    inner: BroadcastStream<Arc<PreSerializedMessage>>,
+    /// Present only for a filtered subscription, which can also lose messages
+    /// in the dispatcher before anything is matched against its filter.
+    filtered: Option<crate::filter::Subscription>,
     stream_type: SseStreamType,
-    pending_bytes: &AtomicU64,
-) -> Option<Result<Event, std::convert::Infallible>> {
-    let text = match stream_type {
-        SseStreamType::Full => &msg.full,
-        SseStreamType::DomainsOnly => &msg.domains_only,
-        SseStreamType::Lite => &msg.lite,
-    };
-    pending_bytes.fetch_add(text.len() as u64, Ordering::Relaxed);
-
-    // Payloads are pre-validated Utf8Bytes — no per-client UTF-8 scan here.
-    // (Event::data still copies into the event's own buffer; that copy is
-    // inherent to axum's SSE Event API.)
-    Some(Ok(Event::default().data(text.as_str())))
-}
-
-struct SseStreamWrapper<S> {
-    inner: std::pin::Pin<Box<S>>,
-    limiter: Arc<ConnectionLimiter>,
     client_ip: IpAddr,
     stats: Arc<crate::api::ServerStats>,
-    pending_bytes: Arc<AtomicU64>,
+    /// Outbound bytes for this connection, pushed to the shared counter in
+    /// batches. Per-message writes to the global counter would put every
+    /// subscriber on the same cache line.
+    pending_bytes: u64,
+    lag: LagWindow,
+    /// Set once the drop budget is spent; the next poll ends the stream.
+    closing: bool,
+    /// Ends the stream when the server is stopping, so graceful shutdown does
+    /// not wait for a client that would otherwise stay connected indefinitely.
+    shutdown: std::pin::Pin<Box<WaitForCancellationFutureOwned>>,
+    _slot: ConnectionGuard,
 }
 
-impl<S> SseStreamWrapper<S> {
+impl SseStreamWrapper {
     /// Move this connection's accumulated bytes into the shared counter.
-    fn flush_bytes(&self) {
-        let n = self.pending_bytes.swap(0, Ordering::Relaxed);
+    fn flush_bytes(&mut self) {
+        let n = std::mem::take(&mut self.pending_bytes);
         if n > 0 {
             self.stats.bytes_sent.fetch_add(n, Ordering::Relaxed);
             metrics::counter!("certstream_bytes_sent_total", "protocol" => "sse").increment(n);
@@ -146,10 +155,9 @@ impl<S> SseStreamWrapper<S> {
     }
 }
 
-impl<S> Drop for SseStreamWrapper<S> {
+impl Drop for SseStreamWrapper {
     fn drop(&mut self) {
         self.flush_bytes();
-        self.limiter.release(self.client_ip);
         SSE_CONNECTION_COUNT.fetch_sub(1, Ordering::Relaxed);
         update_sse_metrics();
         info!(
@@ -160,24 +168,83 @@ impl<S> Drop for SseStreamWrapper<S> {
     }
 }
 
-impl<S> futures_util::Stream for SseStreamWrapper<S>
-where
-    S: futures_util::Stream<Item = Result<Event, std::convert::Infallible>>,
-{
+impl futures_util::Stream for SseStreamWrapper {
     type Item = Result<Event, std::convert::Infallible>;
 
     fn poll_next(
         mut self: std::pin::Pin<&mut Self>,
         cx: &mut std::task::Context<'_>,
     ) -> std::task::Poll<Option<Self::Item>> {
-        let polled = self.inner.as_mut().poll_next(cx);
-        // Long-lived connections would otherwise only report their bytes on
-        // disconnect, which for SSE can be hours.
-        const FLUSH_THRESHOLD_BYTES: u64 = 256 * 1024;
-        if self.pending_bytes.load(Ordering::Relaxed) >= FLUSH_THRESHOLD_BYTES {
-            self.flush_bytes();
+        use std::future::Future;
+        use std::task::Poll;
+
+        if self.closing || self.shutdown.as_mut().poll(cx).is_ready() {
+            return Poll::Ready(None);
         }
-        polled
+
+        // Reported ahead of the channel's own loss, and counted the same way:
+        // from the consumer's side a message the dispatcher never matched and
+        // one this connection could not keep up with are both gaps.
+        if let Some(sub) = self.filtered.as_mut()
+            && let dropped = sub.take_upstream_gap()
+            && dropped > 0
+        {
+            metrics::counter!("certstream_sse_messages_lagged").increment(dropped);
+            let over_budget = self.lag.record(Instant::now(), dropped);
+            if over_budget {
+                self.closing = true;
+                metrics::counter!("certstream_sse_disconnect_lag").increment(1);
+            }
+            return Poll::Ready(Some(Ok(gap_event(dropped, over_budget))));
+        }
+
+        match std::pin::Pin::new(&mut self.inner).poll_next(cx) {
+            Poll::Pending => Poll::Pending,
+            Poll::Ready(None) => Poll::Ready(None),
+            Poll::Ready(Some(Ok(msg))) => {
+                let text = match self.stream_type {
+                    SseStreamType::Full => &msg.full,
+                    SseStreamType::DomainsOnly => &msg.domains_only,
+                    SseStreamType::Lite => &msg.lite,
+                    SseStreamType::V2 => &msg.v2,
+                };
+                if text.is_empty() {
+                    // Nothing to send for this stream; poll again for the next
+                    // message instead of emitting an empty event.
+                    cx.waker().wake_by_ref();
+                    return Poll::Pending;
+                }
+                // Payloads are pre-validated Utf8Bytes — no per-client UTF-8
+                // scan here. (Event::data still copies into the event's own
+                // buffer; that copy is inherent to axum's SSE Event API.)
+                let event = Event::default().data(text.as_str());
+                self.pending_bytes += text.len() as u64;
+
+                // Long-lived connections would otherwise only report their
+                // bytes on disconnect, which for SSE can be hours.
+                const FLUSH_THRESHOLD_BYTES: u64 = 256 * 1024;
+                if self.pending_bytes >= FLUSH_THRESHOLD_BYTES {
+                    self.flush_bytes();
+                }
+                Poll::Ready(Some(Ok(event)))
+            }
+            Poll::Ready(Some(Err(BroadcastStreamRecvError::Lagged(dropped)))) => {
+                metrics::counter!("certstream_sse_messages_lagged").increment(dropped);
+                let over_budget = self.lag.record(Instant::now(), dropped);
+                if over_budget {
+                    self.closing = true;
+                    metrics::counter!("certstream_sse_disconnect_lag").increment(1);
+                    info!(
+                        ip = %self.client_ip,
+                        dropped = self.lag.dropped_in_window(),
+                        "SSE client exceeded its drop budget, disconnecting"
+                    );
+                } else {
+                    debug!(dropped, ip = %self.client_ip, "SSE client lagged, skipping messages");
+                }
+                Poll::Ready(Some(Ok(gap_event(dropped, over_budget))))
+            }
+        }
     }
 }
 
@@ -192,214 +259,90 @@ pub fn sse_connection_count() -> u64 {
 
 #[cfg(test)]
 mod tests {
+    // Handler-level checks. The wire behaviour (filters, gaps, slow
+    // subscribers) is covered over a real socket in tests/filtered_subscription.rs
+    // and tests/slow_subscriber.rs.
     use super::*;
     use crate::api::ServerStats;
     use crate::config::{ConnectionLimitConfig, StreamConfig};
-    use crate::models::PreSerializedMessage;
+    use crate::deflate::DeflateHub;
+    use crate::filter::FilterHub;
+    use crate::middleware::ConnectionLimiter;
     use crate::websocket::{AppState, ConnectionCounter};
-    use axum::extract::ws::Utf8Bytes;
-    use axum::extract::{ConnectInfo, Query, State};
-    use futures_util::stream;
-    use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+    use std::net::Ipv4Addr;
     use tokio::sync::broadcast;
 
     fn addr() -> SocketAddr {
         SocketAddr::new(IpAddr::V4(Ipv4Addr::new(127, 0, 0, 1)), 12345)
     }
 
-    fn app_state(streams: StreamConfig) -> Arc<AppState> {
+    fn app_state(streams: StreamConfig, limits: ConnectionLimitConfig) -> Arc<AppState> {
         let (tx, _rx) = broadcast::channel(16);
         Arc::new(AppState {
-            tx,
+            tx: tx.clone(),
             connections: ConnectionCounter::new(),
-            limiter: ConnectionLimiter::new(ConnectionLimitConfig::default(), None),
+            limiter: ConnectionLimiter::new(limits, None),
             streams: Arc::new(streams),
             stats: Arc::new(ServerStats::new()),
+            filters: FilterHub::new(tx.clone()),
+            deflate: DeflateHub::new(tx, 16),
+            shutdown: tokio_util::sync::CancellationToken::new(),
         })
     }
 
-    fn message() -> Arc<PreSerializedMessage> {
-        Arc::new(PreSerializedMessage {
-            full: Utf8Bytes::from_static(r#"{"stream":"full"}"#),
-            lite: Utf8Bytes::from_static(r#"{"stream":"lite"}"#),
-            domains_only: Utf8Bytes::from_static(r#"{"stream":"domains"}"#),
-        })
+    async fn status(state: Arc<AppState>, stream: Option<&str>) -> StatusCode {
+        handle_sse_stream(
+            Query(SseQueryParams {
+                stream: stream.map(str::to_string),
+                ..Default::default()
+            }),
+            State(state),
+            ConnectInfo(addr()),
+            HeaderMap::new(),
+        )
+        .await
+        .into_response()
+        .status()
     }
 
     #[test]
     fn stream_type_from_str() {
         assert!(matches!(SseStreamType::from_str("full"), SseStreamType::Full));
         assert!(matches!(SseStreamType::from_str("domains"), SseStreamType::DomainsOnly));
-        assert!(matches!(
-            SseStreamType::from_str("domains-only"),
-            SseStreamType::DomainsOnly
-        ));
+        assert!(matches!(SseStreamType::from_str("domains-only"), SseStreamType::DomainsOnly));
+        assert!(matches!(SseStreamType::from_str("v2"), SseStreamType::V2));
         assert!(matches!(SseStreamType::from_str("lite"), SseStreamType::Lite));
         assert!(matches!(SseStreamType::from_str("anything-else"), SseStreamType::Lite));
         assert!(matches!(SseStreamType::from_str(""), SseStreamType::Lite));
     }
 
-    #[test]
-    fn process_message_selects_the_requested_stream_and_counts_bytes() {
-        let msg = message();
-        let counter = AtomicU64::new(0);
+    /// merkleye's certstream plugin connects to `/sse?stream=full` with the
+    /// default stream configuration; that must stay a 200.
+    #[tokio::test]
+    async fn the_full_stream_is_served_by_default() {
+        let state = app_state(StreamConfig::default(), ConnectionLimitConfig::default());
+        assert_eq!(status(state, Some("full")).await, StatusCode::OK);
+    }
 
-        let full = process_message(msg.clone(), SseStreamType::Full, &counter).unwrap();
-        assert!(matches!(full, Ok(_)));
-        assert_eq!(counter.load(Ordering::Relaxed), msg.full.len() as u64);
-
-        let before = counter.load(Ordering::Relaxed);
-        let _ = process_message(msg.clone(), SseStreamType::Lite, &counter).unwrap();
-        assert_eq!(
-            counter.load(Ordering::Relaxed),
-            before + msg.lite.len() as u64
+    #[tokio::test]
+    async fn a_disabled_stream_is_a_404() {
+        let state = app_state(
+            StreamConfig { full: false, ..StreamConfig::default() },
+            ConnectionLimitConfig::default(),
         );
-
-        let before = counter.load(Ordering::Relaxed);
-        let expected_len = msg.domains_only.len() as u64;
-        let _ = process_message(msg, SseStreamType::DomainsOnly, &counter).unwrap();
-        assert_eq!(counter.load(Ordering::Relaxed), before + expected_len);
+        assert_eq!(status(state.clone(), Some("full")).await, StatusCode::NOT_FOUND);
+        // v2 is off by default.
+        let state = app_state(StreamConfig::default(), ConnectionLimitConfig::default());
+        assert_eq!(status(state, Some("v2")).await, StatusCode::NOT_FOUND);
     }
 
     #[tokio::test]
-    async fn handle_sse_stream_rejects_over_the_connection_limit() {
-        let (tx, _rx) = broadcast::channel(16);
-        let state = Arc::new(AppState {
-            tx,
-            connections: ConnectionCounter::new(),
-            // The limiter no-ops (try_acquire always true) unless enabled,
-            // so a default config could never actually reject anything.
-            limiter: ConnectionLimiter::new(
-                ConnectionLimitConfig {
-                    enabled: true,
-                    max_connections: 1,
-                    per_ip_limit: None,
-                },
-                None,
-            ),
-            streams: Arc::new(StreamConfig::default()),
-            stats: Arc::new(ServerStats::new()),
-        });
-        // Exhaust the single connection slot before the handler ever gets a
-        // chance.
-        let ip = addr().ip();
-        assert!(state.limiter.try_acquire(ip));
-        assert!(!state.limiter.try_acquire(ip));
-
-        let response = handle_sse_stream(
-            Query(SseQueryParams { stream: None }),
-            State(state),
-            ConnectInfo(addr()),
-        )
-        .await
-        .into_response();
-        assert_eq!(response.status(), StatusCode::TOO_MANY_REQUESTS);
-    }
-
-    #[tokio::test]
-    async fn handle_sse_stream_404s_for_a_disabled_stream() {
-        let state = app_state(StreamConfig {
-            full: false,
-            lite: true,
-            domains_only: true,
-        });
-
-        let response = handle_sse_stream(
-            Query(SseQueryParams {
-                stream: Some("full".to_string()),
-            }),
-            State(state),
-            ConnectInfo(addr()),
-        )
-        .await
-        .into_response();
-        assert_eq!(response.status(), StatusCode::NOT_FOUND);
-    }
-
-    #[tokio::test]
-    async fn handle_sse_stream_succeeds_for_an_enabled_stream() {
-        let state = app_state(StreamConfig::default());
-
-        let response = handle_sse_stream(
-            Query(SseQueryParams {
-                stream: Some("lite".to_string()),
-            }),
-            State(state),
-            ConnectInfo(addr()),
-        )
-        .await
-        .into_response();
-        assert_eq!(response.status(), StatusCode::OK);
-    }
-
-    #[tokio::test]
-    async fn wrapper_flushes_pending_bytes_and_releases_its_slot_on_drop() {
-        // Enabled, or try_acquire/current_connections are both no-ops (see
-        // ConnectionLimiter::try_acquire's `if !config.enabled` short
-        // circuit) and this test would prove nothing.
-        let limiter = ConnectionLimiter::new(
-            ConnectionLimitConfig {
-                enabled: true,
-                max_connections: 10,
-                per_ip_limit: None,
-            },
-            None,
+    async fn a_connection_over_the_limit_is_refused() {
+        let state = app_state(
+            StreamConfig::default(),
+            ConnectionLimitConfig { enabled: true, max_connections: 1, per_ip_limit: None },
         );
-        let ip = addr().ip();
-        assert!(limiter.try_acquire(ip));
-        assert_eq!(limiter.current_connections(), 1);
-
-        let stats = Arc::new(ServerStats::new());
-        let pending_bytes = Arc::new(AtomicU64::new(0));
-        // SSE_CONNECTION_COUNT is a process-global static that every other
-        // sse::tests case (including the real end-to-end connections in
-        // handle_socket_tests) touches too, concurrently -- cargo test runs
-        // them in parallel -- so its exact value isn't something this test
-        // can assert on without flaking. What's actually being verified
-        // here (flush-on-drop, limiter release) is test-local state, so
-        // just increment it for realism and leave it at that; the drop
-        // line that decrements it back still runs and is still covered.
-        SSE_CONNECTION_COUNT.fetch_add(1, Ordering::Relaxed);
-
-        {
-            let wrapper = SseStreamWrapper {
-                inner: Box::pin(stream::empty::<Result<Event, std::convert::Infallible>>()),
-                limiter: limiter.clone(),
-                client_ip: ip,
-                stats: stats.clone(),
-                pending_bytes: pending_bytes.clone(),
-            };
-            pending_bytes.store(123, Ordering::Relaxed);
-            drop(wrapper);
-        }
-
-        assert_eq!(stats.bytes_sent.load(Ordering::Relaxed), 123);
-        assert_eq!(limiter.current_connections(), 0);
-    }
-
-    #[tokio::test]
-    async fn wrapper_flushes_mid_stream_once_the_threshold_is_crossed() {
-        let limiter = ConnectionLimiter::new(ConnectionLimitConfig::default(), None);
-        let ip = addr().ip();
-        assert!(limiter.try_acquire(ip));
-        let stats = Arc::new(ServerStats::new());
-        let pending_bytes = Arc::new(AtomicU64::new(0));
-
-        let mut wrapper = SseStreamWrapper {
-            inner: Box::pin(stream::once(async {
-                Ok(Event::default().data("x"))
-            })),
-            limiter,
-            client_ip: ip,
-            stats: stats.clone(),
-            pending_bytes: pending_bytes.clone(),
-        };
-        // Simulate accumulated bytes crossing FLUSH_THRESHOLD_BYTES from a
-        // previous message, then poll once to trigger the mid-stream flush.
-        pending_bytes.store(256 * 1024, Ordering::Relaxed);
-        let item = futures_util::StreamExt::next(&mut wrapper).await;
-        assert!(item.is_some());
-        assert_eq!(stats.bytes_sent.load(Ordering::Relaxed), 256 * 1024);
-        assert_eq!(pending_bytes.load(Ordering::Relaxed), 0);
+        let _held = state.limiter.acquire(addr().ip(), None).expect("first slot");
+        assert_eq!(status(state, None).await, StatusCode::TOO_MANY_REQUESTS);
     }
 }

@@ -20,12 +20,24 @@ pub mod state;
 #[doc(hidden)]
 pub mod websocket;
 #[doc(hidden)]
+pub mod deflate;
+#[doc(hidden)]
 pub mod memstats;
 #[doc(hidden)]
 pub mod middleware;
 #[doc(hidden)]
+pub mod nats;
+#[doc(hidden)]
+pub mod backfill;
+#[doc(hidden)]
+pub mod filter;
+#[doc(hidden)]
 pub mod hot_reload;
+#[doc(hidden)]
+pub mod lag_policy;
 #[doc(hidden)]
 pub mod rate_limit;
 #[doc(hidden)]
 pub mod sse;
+#[doc(hidden)]
+pub mod tls;
