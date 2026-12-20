@@ -20,3 +20,7 @@ heap-profile/
 benchmarks/results/
 benchmarks/__pycache__/
 __pycache__/
+
+# Release tooling (npm ci) and the per-platform SBOMs the release build writes.
+node_modules/
+sbom/
