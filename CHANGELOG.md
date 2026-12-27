@@ -1,3 +1,19 @@
+## [1.0.2](https://github.com/Merkleye/certstream-server/compare/v1.0.1...v1.0.2) (2026-12-27)
+
+### Bug Fixes
+
+* **ct:** publish leaf certificates the parser rejects, with parse_error ([#7](https://github.com/Merkleye/certstream-server/issues/7)) ([72fdcf4](https://github.com/Merkleye/certstream-server/commit/72fdcf45a89d07fb91ad019042a033a3e5d745da))
+
+
+
+## Container Image
+
+- `docker pull ghcr.io/merkleye/certstream-server:v1.0.2` — this exact release
+- `docker pull ghcr.io/merkleye/certstream-server:v1` — newest 1.x
+- `docker pull ghcr.io/merkleye/certstream-server:latest` — newest release
+
+[Package page](https://github.com/merkleye/certstream-server/pkgs/container/certstream-server)
+
 ## [1.0.1](https://github.com/Merkleye/certstream-server/compare/v1.0.0...v1.0.1) (2026-12-20)
 
 ### Bug Fixes
