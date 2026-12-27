@@ -162,7 +162,7 @@ fn parse_x509_entry(
     }
 
     let cert_bytes = &cert_data[3..3 + cert_len];
-    let leaf_cert = parse_certificate_with_options(cert_bytes, opts)?;
+    let leaf_cert = parse_leaf_certificate_with_options(cert_bytes, opts);
 
     Some(ParsedEntry {
         update_type: Cow::Borrowed("X509LogEntry"),
@@ -196,7 +196,7 @@ fn parse_precert_entry(
     }
 
     let precert_bytes = &extra_bytes[3..3 + precert_len];
-    let mut leaf_cert = parse_certificate_with_options(precert_bytes, opts)?;
+    let mut leaf_cert = parse_leaf_certificate_with_options(precert_bytes, opts);
     leaf_cert.extensions.ctl_poison_byte = true;
 
     let chain_offset = 3 + precert_len;
@@ -225,8 +225,56 @@ pub fn parse_certificate(der_bytes: &[u8], include_der: bool) -> Option<LeafCert
     )
 }
 
+/// Strict parse: `None` when x509-parser rejects the DER. Right for chain and
+/// issuer certificates, where a broken one is simply left out of the chain;
+/// wrong for a log entry's own leaf - see [`parse_leaf_certificate_with_options`].
 pub fn parse_certificate_with_options(der_bytes: &[u8], opts: ParseOptions) -> Option<LeafCert> {
-    let (_, cert) = X509Certificate::from_der(der_bytes).ok()?;
+    try_parse_certificate(der_bytes, opts).ok()
+}
+
+/// Parse a log entry's leaf certificate, never dropping it.
+///
+/// A certificate x509-parser rejects is still a certificate a CA got into a
+/// CT log, and a malformed one is disproportionately likely to be mis-issued
+/// - exactly what a CT monitor downstream exists to catch. Returning `None`
+/// here used to make this parser a filter on the whole firehose that no
+/// subscriber could see past: the entry was counted in
+/// `certstream_parse_failures` and never published.
+///
+/// The fallback is deliberately minimal rather than a second parser: the
+/// hashes (which need no parsing), `as_der` so a subscriber can apply its
+/// own, more lenient one, and `parse_error` saying why this one gave up.
+/// Every parsed field is left at its default, so `all_domains` is empty and
+/// a name-filtered subscriber sees nothing it would not have seen before.
+pub fn parse_leaf_certificate_with_options(der_bytes: &[u8], opts: ParseOptions) -> LeafCert {
+    try_parse_certificate(der_bytes, opts)
+        .unwrap_or_else(|err| unparsed_leaf(der_bytes, opts, err))
+}
+
+fn unparsed_leaf(der_bytes: &[u8], opts: ParseOptions, parse_error: String) -> LeafCert {
+    let sha1_hash = calculate_sha1(der_bytes);
+    let (sha256_raw, sha256_hash) = calculate_sha256(der_bytes);
+    LeafCert {
+        subject: Subject::default(),
+        issuer: Subject::default(),
+        serial_number: String::new(),
+        not_before: 0,
+        not_after: 0,
+        fingerprint: Arc::from(sha1_hash.as_str()),
+        sha1: sha1_hash,
+        sha256: sha256_hash,
+        sha256_raw,
+        signature_algorithm: Cow::Borrowed("unknown"),
+        is_ca: false,
+        all_domains: DomainList::new(),
+        as_der: opts.include_der.then(|| STANDARD.encode(der_bytes)),
+        extensions: Extensions::default(),
+        parse_error: Some(parse_error),
+    }
+}
+
+fn try_parse_certificate(der_bytes: &[u8], opts: ParseOptions) -> Result<LeafCert, String> {
+    let (_, cert) = X509Certificate::from_der(der_bytes).map_err(|e| e.to_string())?;
 
     let mut subject = extract_name(cert.subject());
     let mut issuer = extract_name(cert.issuer());
@@ -271,7 +319,7 @@ pub fn parse_certificate_with_options(der_bytes: &[u8], opts: ParseOptions) -> O
         None
     };
 
-    Some(LeafCert {
+    Ok(LeafCert {
         subject,
         issuer,
         serial_number,
@@ -286,6 +334,7 @@ pub fn parse_certificate_with_options(der_bytes: &[u8], opts: ParseOptions) -> O
         all_domains,
         as_der,
         extensions,
+        parse_error: None,
     })
 }
 
@@ -869,8 +918,80 @@ mod tests {
         leaf[16] = 0xFF;
         let encoded = STANDARD.encode(&leaf);
         let extra = STANDARD.encode([0u8; 4]);
-        // Should return None because the cert bytes are not valid DER
-        assert!(parse_leaf_input(&encoded, &extra).is_none());
+        // Published anyway: the entry's framing is fine, only the
+        // certificate inside it is not, and a subscriber can still see its
+        // DER and decide for itself. See parse_leaf_certificate_with_options.
+        let parsed = parse_leaf_input(&encoded, &extra)
+            .expect("a well-framed entry must be published even when its certificate is not DER");
+        let leaf = &parsed.leaf_cert;
+        assert!(leaf.parse_error.is_some(), "parse_error must say why");
+        assert!(leaf.all_domains.is_empty());
+        assert_eq!(
+            leaf.as_der.as_deref(),
+            Some(STANDARD.encode([0xFF, 0xFF]).as_str())
+        );
+        assert_eq!(leaf.sha256_raw, calculate_sha256(&[0xFF, 0xFF]).0);
+        assert_eq!(parsed.update_type, "X509LogEntry");
+    }
+
+    #[test]
+    fn test_parse_leaf_input_precert_entry_type_invalid_cert() {
+        // Entry type 1 (precert): the precertificate lives in extra_data,
+        // behind its own 3-byte length.
+        let mut leaf = vec![0u8; 20];
+        leaf[11] = 1;
+        let mut extra = vec![0, 0, 3, 0x30, 0x7F, 0x00];
+        extra.extend_from_slice(&[0, 0, 0]); // empty chain
+        let parsed = parse_leaf_input(&STANDARD.encode(&leaf), &STANDARD.encode(&extra))
+            .expect("a well-framed precert entry must be published");
+        assert!(parsed.leaf_cert.parse_error.is_some());
+        assert!(
+            parsed.leaf_cert.extensions.ctl_poison_byte,
+            "the entry type still says precertificate"
+        );
+        assert_eq!(parsed.update_type, "PrecertLogEntry");
+    }
+
+    #[test]
+    fn test_parse_leaf_certificate_rejected_der() {
+        // A real certificate cut short: x509-parser rejects it, and the
+        // strict parse still drops it, as chain parsing relies on.
+        let mut der = generate_self_signed_der("cut.example");
+        der.truncate(der.len() - 10);
+        assert!(parse_certificate_with_options(&der, ParseOptions::default()).is_none());
+
+        let leaf = parse_leaf_certificate_with_options(&der, ParseOptions::default());
+        assert!(leaf.parse_error.as_deref().is_some_and(|e| !e.is_empty()));
+        assert_eq!(leaf.as_der.as_deref(), Some(STANDARD.encode(&der).as_str()));
+        assert_eq!(leaf.sha256_raw, calculate_sha256(&der).0);
+        assert_eq!(leaf.sha1, calculate_sha1(&der));
+        assert_eq!(&*leaf.fingerprint, leaf.sha1.as_str());
+        assert_eq!(leaf.signature_algorithm, "unknown");
+        assert!(leaf.all_domains.is_empty());
+
+        let no_der = parse_leaf_certificate_with_options(
+            &der,
+            ParseOptions {
+                include_der: false,
+                parse_extensions: true,
+            },
+        );
+        assert!(
+            no_der.as_der.is_none(),
+            "include_der=false is honoured on the fallback too"
+        );
+        assert!(no_der.parse_error.is_some());
+    }
+
+    #[test]
+    fn test_parse_leaf_certificate_valid_der_matches_strict() {
+        let der = generate_self_signed_der("same.example");
+        let strict = parse_certificate_with_options(&der, ParseOptions::default()).unwrap();
+        let leaf = parse_leaf_certificate_with_options(&der, ParseOptions::default());
+        assert!(leaf.parse_error.is_none());
+        assert_eq!(leaf.sha256, strict.sha256);
+        assert_eq!(leaf.all_domains, strict.all_domains);
+        assert_eq!(leaf.serial_number, strict.serial_number);
     }
 
     #[test]

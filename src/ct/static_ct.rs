@@ -18,7 +18,7 @@ use tracing::{debug, error, info, warn};
 use super::watcher::LogHealth;
 use super::{
     CtLog, ParseOptions, WatcherContext, broadcast_cert, build_cached_cert,
-    parse_certificate_with_options,
+    parse_certificate_with_options, parse_leaf_certificate_with_options,
 };
 use crate::config::{CheckpointSignatureMode, TreeSizeSource};
 use crate::models::VerificationState;
@@ -1987,21 +1987,16 @@ pub async fn run_static_ct_watcher(log: CtLog, ctx: WatcherContext) {
                         job_counter_leaf_index_mismatch.increment(1);
                     }
 
-                    let parsed = match parse_certificate_with_options(
-                        &leaf.cert_der,
-                        leaf_parse_opts,
-                    ) {
-                        Some(p) => p,
-                        None => {
-                            debug!(log = %job_log_name, index = cert_index, "skipped unparseable cert (static CT)");
-                            job_counter_parse_failures.increment(1);
-                            // Nothing will ever be published for this
-                            // index, so settle it or the durable position
-                            // stops here.
-                            skipped.push(cert_index);
-                            continue;
-                        }
-                    };
+                    // Never dropped: a leaf x509-parser rejects is published
+                    // with its hashes, as_der and parse_error (see
+                    // parse_leaf_certificate_with_options), and still counted
+                    // as a parse failure.
+                    let parsed =
+                        parse_leaf_certificate_with_options(&leaf.cert_der, leaf_parse_opts);
+                    if parsed.parse_error.is_some() {
+                        debug!(log = %job_log_name, index = cert_index, "publishing leaf x509-parser rejected (static CT)");
+                        job_counter_parse_failures.increment(1);
+                    }
 
                     job_counter_entries_parsed.increment(1);
 

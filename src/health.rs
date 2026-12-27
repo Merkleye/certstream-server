@@ -132,6 +132,7 @@ pub async fn example_json() -> Json<CertificateMessage> {
                 ],
                 as_der: Some("BASE64_ENCODED_DER_DATA".to_string()),
                 extensions,
+                parse_error: None,
             }),
             chain: Some(vec![Arc::new(ChainCert {
                 subject: issuer,
