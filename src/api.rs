@@ -431,6 +431,7 @@ mod tests {
                 signature_algorithm: Cow::Borrowed("SHA256withRSA"),
                 as_der: None,
                 extensions: Extensions::default(),
+                parse_error: None,
             }),
             seen: 1.0,
             source: Arc::new(crate::models::Source {
@@ -720,6 +721,7 @@ mod handler_tests {
             all_domains: smallvec::smallvec!["example.com".to_string()],
             as_der: None,
             extensions: Extensions::default(),
+            parse_error: None,
         };
         CachedCert {
             leaf: Arc::new(leaf),

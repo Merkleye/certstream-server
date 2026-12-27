@@ -586,6 +586,7 @@ mod broadcast_tests {
             all_domains: smallvec::SmallVec::new(),
             as_der: None,
             sha256_raw: [0u8; 32],
+            parse_error: None,
         })
     }
 

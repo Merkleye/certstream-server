@@ -387,6 +387,7 @@ mod tests {
             all_domains: domains.iter().map(|d| d.to_string()).collect(),
             as_der: None,
             extensions: Default::default(),
+            parse_error: None,
         }
     }
 

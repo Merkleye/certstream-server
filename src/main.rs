@@ -1112,8 +1112,8 @@ async fn run_backfill(request: Result<cli::BackfillArgs, String>, config: &Confi
     match report {
         Ok(r) => {
             eprintln!(
-                "backfill complete: {} of {} entries written, {} unparseable, {} fetch failures",
-                r.written, r.requested, r.unparseable, r.fetch_failures
+                "backfill complete: {} of {} entries written ({} with a leaf x509-parser rejected), {} unparseable, {} fetch failures",
+                r.written, r.requested, r.degraded, r.unparseable, r.fetch_failures
             );
             if r.fetch_failures > 0 {
                 std::process::exit(1);

@@ -101,6 +101,7 @@ fn message(domain: &str, issuer_o: &str) -> Arc<PreSerializedMessage> {
             all_domains,
             as_der: None,
             extensions: Extensions::default(),
+            parse_error: None,
         })),
     })
 }

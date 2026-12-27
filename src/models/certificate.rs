@@ -164,6 +164,11 @@ pub struct LeafCert {
     #[serde(skip_serializing_if = "Option::is_none", default)]
     pub as_der: Option<String>,
     pub extensions: Extensions,
+    /// Why x509-parser rejected this leaf, when it did. Such a leaf is still
+    /// published (see `parse_leaf_certificate_with_options`) with only its
+    /// hashes and `as_der`; absent from the JSON for every leaf that parsed.
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub parse_error: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -626,6 +631,20 @@ mod tests {
         .unwrap();
         assert!(on.v2.contains(r#""version":2"#));
     }
+    #[test]
+    fn full_stream_carries_parse_error_only_when_set() {
+        let mut msg = make_test_message();
+        let full = serde_json::to_value(&msg).unwrap();
+        assert!(
+            full["data"]["leaf_cert"].get("parse_error").is_none(),
+            "a leaf that parsed must not grow a parse_error key"
+        );
+
+        Arc::make_mut(&mut msg.data.leaf_cert).parse_error = Some("bad DER".into());
+        let full = serde_json::to_value(&msg).unwrap();
+        assert_eq!(full["data"]["leaf_cert"]["parse_error"], "bad DER");
+    }
+
     use smallvec::smallvec;
     use std::borrow::Cow;
     use std::sync::Arc;
@@ -657,6 +676,7 @@ mod tests {
                     all_domains: smallvec!["example.com".into(), "www.example.com".into()],
                     as_der: None,
                     extensions: Extensions::default(),
+                    parse_error: None,
                 }),
                 chain: None,
                 cert_index: 12345,

@@ -834,9 +834,19 @@ pub async fn run_watcher_with_cache(log: CtLog, ctx: WatcherContext) {
                                     &entry.extra_data,
                                     parse_opts,
                                 ) {
-                                    Some(p) => p,
+                                    Some(p) => {
+                                        // Published all the same (see
+                                        // parse_leaf_certificate_with_options),
+                                        // but still a parse failure, so the
+                                        // series keeps counting it.
+                                        if p.leaf_cert.parse_error.is_some() {
+                                            debug!(log = %job_log_name, index = cert_index, "publishing leaf x509-parser rejected");
+                                            job_counter_parse_failures.increment(1);
+                                        }
+                                        p
+                                    }
                                     None => {
-                                        debug!(log = %job_log_name, index = cert_index, "skipped unparseable cert");
+                                        debug!(log = %job_log_name, index = cert_index, "skipped unparseable log entry");
                                         job_counter_parse_failures.increment(1);
                                         // Nothing will ever be published for
                                         // this index, so settle it or the

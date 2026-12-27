@@ -34,7 +34,11 @@ pub struct BackfillRequest {
 pub struct BackfillReport {
     pub requested: u64,
     pub written: u64,
+    /// Log entries whose framing could not be read; nothing was written.
     pub unparseable: u64,
+    /// Written with `parse_error` set: x509-parser rejected the leaf, and the
+    /// record carries its hashes and DER only.
+    pub degraded: u64,
     pub fetch_failures: u64,
 }
 
@@ -125,6 +129,7 @@ pub async fn run(
         requested: req.end - req.start + 1,
         written: 0,
         unparseable: 0,
+        degraded: 0,
         fetch_failures: 0,
     };
 
@@ -251,6 +256,9 @@ async fn backfill_rfc6962(
                 Default::default(),
             ) {
                 Some(parsed) => {
+                    if parsed.leaf_cert.parse_error.is_some() {
+                        report.degraded += 1;
+                    }
                     let chain = parsed.parse_chain();
                     let msg = CertificateMessage {
                         message_type: std::borrow::Cow::Borrowed("certificate_update"),
@@ -324,32 +332,34 @@ async fn backfill_static_ct(
             if cert_index > req.end {
                 break;
             }
-            match crate::ct::parse_certificate_with_options(&leaf.cert_der, Default::default()) {
-                Some(parsed) => {
-                    let msg = CertificateMessage {
-                        message_type: std::borrow::Cow::Borrowed("certificate_update"),
-                        data: CertificateData {
-                            update_type: std::borrow::Cow::Borrowed(if leaf.is_precert {
-                                "PrecertLogEntry"
-                            } else {
-                                "X509LogEntry"
-                            }),
-                            leaf_cert: Arc::new(parsed),
-                            // Issuers live behind a second endpoint; a range
-                            // replay does not chase them.
-                            chain: None,
-                            cert_index,
-                            cert_link: url.clone(),
-                            seen: now_secs(),
-                            submission_timestamp: leaf.submission_timestamp as f64 / 1000.0,
-                            source: Arc::clone(source),
-                            verification,
-                        },
-                    };
-                    write_record(out, &msg, report).await?;
-                }
-                None => report.unparseable += 1,
+            // Every entry is written: a leaf x509-parser rejects carries its
+            // hashes, DER and parse_error (see parse_leaf_certificate_with_options).
+            let parsed =
+                crate::ct::parse_leaf_certificate_with_options(&leaf.cert_der, Default::default());
+            if parsed.parse_error.is_some() {
+                report.degraded += 1;
             }
+            let msg = CertificateMessage {
+                message_type: std::borrow::Cow::Borrowed("certificate_update"),
+                data: CertificateData {
+                    update_type: std::borrow::Cow::Borrowed(if leaf.is_precert {
+                        "PrecertLogEntry"
+                    } else {
+                        "X509LogEntry"
+                    }),
+                    leaf_cert: Arc::new(parsed),
+                    // Issuers live behind a second endpoint; a range
+                    // replay does not chase them.
+                    chain: None,
+                    cert_index,
+                    cert_link: url.clone(),
+                    seen: now_secs(),
+                    submission_timestamp: leaf.submission_timestamp as f64 / 1000.0,
+                    source: Arc::clone(source),
+                    verification,
+                },
+            };
+            write_record(out, &msg, report).await?;
         }
 
         tile_index += 1;
