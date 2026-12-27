@@ -275,7 +275,7 @@ impl ConnectionLimiter {
                 }
             }
             if should_release {
-                self.total_connections.fetch_update(
+                self.total_connections.try_update(
                     Ordering::AcqRel,
                     Ordering::Acquire,
                     |v| Some(v.saturating_sub(1)),
@@ -303,7 +303,7 @@ impl ConnectionLimiter {
         // Saturating, because a hot reload can flip `enabled` from false to
         // true between acquire and release — the acquire never incremented,
         // and an unchecked decrement would underflow the counter.
-        self.total_connections.fetch_update(
+        self.total_connections.try_update(
             Ordering::AcqRel,
             Ordering::Acquire,
             |v| Some(v.saturating_sub(1)),
